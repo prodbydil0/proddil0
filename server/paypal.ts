@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import { getDb, generateOrderNumber, generateReceiptNumber, logAdminAudit } from './db';
 import { sendOrderConfirmedEmails, sendServiceNotificationEmail, getEmailConfig } from './email';
+import { isGeneratedAssetPath } from './storage';
+import { resolveDiscount } from './discounts';
 
 export const PAYPAL_PUBLIC_CLIENT_ID =
   process.env.PAYPAL_CLIENT_ID?.trim() ||
@@ -21,31 +23,81 @@ export function isDemoModeAllowed(): boolean {
   return process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HARNESS === 'true';
 }
 
+/** An error whose message is safe to show to the customer. */
+export class CheckoutError extends Error {
+  constructor(
+    message: string,
+    public statusCode = 400,
+    public code = 'checkout_error',
+  ) {
+    super(message);
+  }
+}
+
 function getPayPalApiBase(): string {
+  // The automated tests run against a local stand-in. The override is ignored everywhere else.
+  if (process.env.NODE_ENV === 'test' && process.env.PAYPAL_API_BASE) return process.env.PAYPAL_API_BASE;
   const mode = (process.env.PAYPAL_MODE || 'live').toLowerCase();
   return mode === 'sandbox' ? 'https://api-m.sandbox.paypal.com' : 'https://api-m.paypal.com';
 }
 
+let cachedToken: { value: string; expiresAt: number; key: string } | null = null;
+
 async function getPayPalAccessToken(): Promise<string> {
   const secret = process.env.PAYPAL_CLIENT_SECRET?.trim();
-  if (!secret) {
-    throw new Error('PAYPAL_CLIENT_SECRET is not configured on the server.');
-  }
+  if (!secret) throw new CheckoutError('Online payment is not configured on this server.', 503, 'paypal_not_configured');
+  const key = `${getPayPalApiBase()}:${secret.length}:${PAYPAL_PUBLIC_CLIENT_ID}`;
+  if (cachedToken && cachedToken.key === key && cachedToken.expiresAt > Date.now()) return cachedToken.value;
+
   const auth = Buffer.from(`${PAYPAL_PUBLIC_CLIENT_ID}:${secret}`).toString('base64');
   const resp = await fetch(`${getPayPalApiBase()}/v1/oauth2/token`, {
     method: 'POST',
-    headers: {
-      Authorization: `Basic ${auth}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
+    headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: 'grant_type=client_credentials',
+    signal: AbortSignal.timeout(15_000),
   });
   if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`PayPal OAuth failed (${resp.status}): ${errText}`);
+    console.error(`[paypal] OAuth request failed with HTTP ${resp.status}.`);
+    throw new CheckoutError('PayPal is not reachable right now. Nothing was charged. Try again in a minute.', 502, 'paypal_auth');
   }
-  const data = (await resp.json()) as { access_token: string };
+  const data = (await resp.json()) as { access_token: string; expires_in?: number };
+  cachedToken = { value: data.access_token, key, expiresAt: Date.now() + Math.max(60, (data.expires_in || 300) - 120) * 1000 };
   return data.access_token;
+}
+
+interface PayPalResponse<T> {
+  ok: boolean;
+  status: number;
+  data: T;
+  issue: string;
+}
+
+async function callPayPal<T>(
+  method: 'GET' | 'POST',
+  apiPath: string,
+  options: { body?: string; requestId?: string } = {},
+): Promise<PayPalResponse<T>> {
+  const token = await getPayPalAccessToken();
+  let resp: Response;
+  try {
+    resp = await fetch(`${getPayPalApiBase()}${apiPath}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation',
+        ...(options.requestId ? { 'PayPal-Request-Id': options.requestId } : {}),
+      },
+      body: options.body,
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    throw new CheckoutError('PayPal did not answer in time. Your order is saved; check its status before paying again.', 504, 'paypal_timeout');
+  }
+  const data = (await resp.json().catch(() => ({}))) as T & { name?: string; debug_id?: string; details?: Array<{ issue?: string }> };
+  const issue = data?.details?.[0]?.issue || data?.name || '';
+  if (!resp.ok) console.error(`[paypal] ${method} ${apiPath.split('/').slice(0, 4).join('/')} HTTP ${resp.status} ${issue} debug_id=${data?.debug_id || '-'}`);
+  return { ok: resp.ok, status: resp.status, data, issue };
 }
 
 export function releaseExpiredReservations(): number {
@@ -68,6 +120,7 @@ export interface CreateCheckoutInput {
   customerEmail: string;
   sessionToken: string;
   acceptedTerms: boolean;
+  discountCode?: string;
   serviceDetails?: {
     artistName?: string;
     songTitle?: string;
@@ -82,17 +135,43 @@ export interface CreateCheckoutInput {
   };
 }
 
+export interface BeatSaleState {
+  status: string;
+  is_vault: number;
+  release_at: string | null;
+  private_mp3_path: string;
+  private_wav_path: string;
+  private_zip_path: string;
+}
+
+/**
+ * Explains why a beat cannot be bought, or returns null when it can.
+ * Both licenses promise MP3, WAV and stems, so all three must exist before money is taken.
+ */
+export function getPurchaseBlocker(beat: BeatSaleState): { code: string; message: string } | null {
+  if (beat.status === 'sold_exclusively') return { code: 'sold', message: 'This beat was sold exclusively and can no longer be licensed.' };
+  if (beat.status !== 'published' || beat.is_vault || (beat.release_at && beat.release_at > new Date().toISOString())) {
+    return { code: 'unavailable', message: 'This beat is not available for licensing.' };
+  }
+  const files = [beat.private_mp3_path, beat.private_wav_path, beat.private_zip_path];
+  if (process.env.NODE_ENV === 'production' && files.some((f) => isGeneratedAssetPath(f))) {
+    return { code: 'demo', message: 'This is a demo track. It is not for sale.' };
+  }
+  if (files.some((f) => !f)) return { code: 'files_missing', message: 'The files for this beat are not ready yet, so it cannot be bought.' };
+  return null;
+}
+
+const RESERVATION_MS = 15 * 60 * 1000;
+
 export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
   const db = getDb();
   const ordersApiEnabled = isOrdersApiEnabled();
   const now = new Date();
   const nowIso = now.toISOString();
-  const reservationExpiresIso = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+  const reservationExpiresIso = new Date(now.getTime() + RESERVATION_MS).toISOString();
 
   if (!input.acceptedTerms) {
-    throw Object.assign(new Error('You must accept the applicable agreement terms before checkout.'), {
-      statusCode: 400,
-    });
+    throw new CheckoutError('Accept the agreement before continuing.');
   }
 
   const tx = db.transaction(() => {
@@ -103,24 +182,20 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
 
     if (input.itemType === 'beat_license') {
       if (!input.beatId || !input.licenseSlug) {
-        throw Object.assign(new Error('Beat ID and license type are required.'), { statusCode: 400 });
+        throw new CheckoutError('Beat ID and license type are required.', 400);
       }
       const beat = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(input.beatId) as
-        | {
+        | ({
             id: string;
             title: string;
             bpm: number;
             musical_key: string;
-            status: string;
-          }
+          } & BeatSaleState)
         | undefined;
 
-      if (!beat || beat.status !== 'published') {
-        throw Object.assign(
-          new Error('This instrumental is no longer available for licensing.'),
-          { statusCode: 409 },
-        );
-      }
+      if (!beat) throw new CheckoutError('This beat is not available for licensing.', 409, 'unavailable');
+      const blocker = getPurchaseBlocker(beat);
+      if (blocker) throw new CheckoutError(blocker.message, 409, blocker.code);
 
       // Check active exclusive checkout reservations by another session
       const activeRes = db
@@ -131,12 +206,7 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         .get(beat.id, nowIso) as { id: string; session_token: string; expires_at: string } | undefined;
 
       if (activeRes && activeRes.session_token !== input.sessionToken) {
-        throw Object.assign(
-          new Error(
-            'This instrumental is currently reserved in an active Exclusive Lease checkout. Please try again shortly if the checkout expires.',
-          ),
-          { statusCode: 409 },
-        );
+        throw new CheckoutError('Another artist is checking out an exclusive license for this beat right now. If they do not finish, it opens again within 15 minutes.', 409);
       }
 
       const license = db
@@ -156,7 +226,7 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         | undefined;
 
       if (!license) {
-        throw Object.assign(new Error('Selected license tier not found.'), { statusCode: 404 });
+        throw new CheckoutError('Selected license tier not found.', 404);
       }
 
       // Price synchronization safeguard for static Hosted Buttons
@@ -164,16 +234,7 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         !ordersApiEnabled &&
         Math.abs(license.price_usd - license.fixed_hosted_button_price_usd) > 0.001
       ) {
-        throw Object.assign(
-          new Error(
-            `Checkout temporarily paused: configured price ($${license.price_usd.toFixed(
-              2,
-            )}) does not match the fixed PayPal Hosted Button amount ($${license.fixed_hosted_button_price_usd.toFixed(
-              2,
-            )}). Configure PayPal Orders API credentials or synchronize pricing in Admin.`,
-          ),
-          { statusCode: 409 },
-        );
+        throw new CheckoutError('Checkout for this license is paused while its price is being updated. Please try again later or contact support.', 409);
       }
 
       const latestVersion = db
@@ -189,9 +250,12 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         contractTemplate: license.contract_template,
       };
 
+      const discount = resolveDiscount(db, input.discountCode, license.slug, license.price_usd);
+      const totalUsd = discount ? discount.totalUsd : license.price_usd;
+
       db.prepare(
-        `INSERT INTO orders (id, order_number, item_type, beat_id, license_id, license_version_id, customer_name, customer_email, subtotal_usd, discount_usd, tax_usd, total_usd, currency, payment_method, payment_status, paypal_hosted_button_id, accepted_terms_at, accepted_terms_snapshot_json, created_at, updated_at)
-         VALUES (?, ?, 'beat_license', ?, ?, ?, ?, ?, ?, 0, 0, ?, 'USD', 'paypal', 'pending', ?, ?, ?, ?, ?)`,
+        `INSERT INTO orders (id, order_number, item_type, beat_id, license_id, license_version_id, customer_name, customer_email, subtotal_usd, discount_usd, discount_code, session_token, tax_usd, total_usd, currency, payment_method, payment_status, paypal_hosted_button_id, accepted_terms_at, accepted_terms_snapshot_json, created_at, updated_at)
+         VALUES (?, ?, 'beat_license', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'USD', 'paypal', 'pending', ?, ?, ?, ?, ?)`,
       ).run(
         orderId,
         orderNumber,
@@ -201,7 +265,10 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         input.customerName.trim(),
         input.customerEmail.trim().toLowerCase(),
         license.price_usd,
-        license.price_usd,
+        discount?.discountUsd || 0,
+        discount?.code || null,
+        input.sessionToken,
+        totalUsd,
         license.paypal_hosted_button_id,
         nowIso,
         JSON.stringify(snapshot),
@@ -241,7 +308,9 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         itemType: 'beat_license' as const,
         productName: beat.title,
         productSubtitle: license.name,
-        totalUsd: license.price_usd,
+        subtotalUsd: license.price_usd,
+        discountUsd: discount?.discountUsd || 0,
+        totalUsd,
         hostedButtonId: license.paypal_hosted_button_id,
         reservationExpiresAt: license.slug === 'exclusive_lease' ? reservationExpiresIso : null,
       };
@@ -249,7 +318,7 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
 
     // Service checkout
     if (!input.serviceSlug) {
-      throw Object.assign(new Error('Service type is required.'), { statusCode: 400 });
+      throw new CheckoutError('Service type is required.', 400);
     }
     const svc = db
       .prepare(`SELECT * FROM service_configs WHERE slug = ?`)
@@ -264,23 +333,19 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
         }
       | undefined;
     if (!svc) {
-      throw Object.assign(new Error('Service configuration not found.'), { statusCode: 404 });
+      throw new CheckoutError('Service configuration not found.', 404);
     }
 
     if (!ordersApiEnabled && Math.abs(svc.price_usd - svc.fixed_hosted_button_price_usd) > 0.001) {
-      throw Object.assign(
-        new Error(
-          `Checkout temporarily paused: service price ($${svc.price_usd.toFixed(
-            2,
-          )}) differs from static Hosted Button ($${svc.fixed_hosted_button_price_usd.toFixed(2)}).`,
-        ),
-        { statusCode: 409 },
-      );
+      throw new CheckoutError('Checkout for this service is paused while its price is being updated. Please try again later or contact support.', 409);
     }
 
+    const discount = resolveDiscount(db, input.discountCode, svc.slug, svc.price_usd);
+    const totalUsd = discount ? discount.totalUsd : svc.price_usd;
+
     db.prepare(
-      `INSERT INTO orders (id, order_number, item_type, service_slug, customer_name, customer_email, subtotal_usd, discount_usd, tax_usd, total_usd, currency, payment_method, payment_status, paypal_hosted_button_id, accepted_terms_at, accepted_terms_snapshot_json, created_at, updated_at)
-       VALUES (?, ?, 'service', ?, ?, ?, ?, 0, 0, ?, 'USD', 'paypal', 'pending', ?, ?, ?, ?, ?)`,
+      `INSERT INTO orders (id, order_number, item_type, service_slug, customer_name, customer_email, subtotal_usd, discount_usd, discount_code, session_token, tax_usd, total_usd, currency, payment_method, payment_status, paypal_hosted_button_id, accepted_terms_at, accepted_terms_snapshot_json, created_at, updated_at)
+       VALUES (?, ?, 'service', ?, ?, ?, ?, ?, ?, ?, 0, ?, 'USD', 'paypal', 'pending', ?, ?, ?, ?, ?)`,
     ).run(
       orderId,
       orderNumber,
@@ -288,7 +353,10 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
       input.customerName.trim(),
       input.customerEmail.trim().toLowerCase(),
       svc.price_usd,
-      svc.price_usd,
+      discount?.discountUsd || 0,
+      discount?.code || null,
+      input.sessionToken,
+      totalUsd,
       svc.paypal_hosted_button_id,
       nowIso,
       JSON.stringify({ serviceName: svc.name, details: input.serviceDetails || {} }),
@@ -339,7 +407,9 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
       itemType: 'service' as const,
       productName: svc.name,
       productSubtitle: svc.slug === 'mix_master' ? 'Audio Engineering Service' : 'Bespoke Production Service',
-      totalUsd: svc.price_usd,
+      subtotalUsd: svc.price_usd,
+      discountUsd: discount?.discountUsd || 0,
+      totalUsd,
       hostedButtonId: svc.paypal_hosted_button_id,
       reservationExpiresAt: null,
     };
@@ -348,27 +418,97 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
   return tx.immediate();
 }
 
-export async function createDynamicPayPalOrder(orderNumber: string) {
-  const db = getDb();
-  const order = db.prepare(`SELECT * FROM orders WHERE order_number = ?`).get(orderNumber) as
-    | {
-        id: string;
-        order_number: string;
-        total_usd: number;
-        currency: string;
-        payment_status: string;
-      }
-    | undefined;
-  if (!order) throw new Error('Order not found.');
-  if (order.payment_status === 'paid') throw new Error('Order is already paid.');
+interface PayableOrderRow extends BeatSaleState {
+  id: string;
+  order_number: string;
+  item_type: 'beat_license' | 'service';
+  beat_id: string | null;
+  license_slug: string | null;
+  total_usd: number;
+  currency: string;
+  payment_status: string;
+  paypal_order_id: string | null;
+  session_token: string | null;
+  product_label: string | null;
+}
 
-  const token = await getPayPalAccessToken();
-  const resp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
+function loadPayableOrder(orderNumber: string): PayableOrderRow {
+  const row = getDb()
+    .prepare(
+      `SELECT o.id, o.order_number, o.item_type, o.beat_id, o.total_usd, o.currency, o.payment_status, o.paypal_order_id, o.session_token,
+              l.slug AS license_slug, b.status, b.is_vault, b.release_at, b.private_mp3_path, b.private_wav_path, b.private_zip_path,
+              (SELECT i.title || ' · ' || i.subtitle FROM order_items i WHERE i.order_id = o.id LIMIT 1) AS product_label
+       FROM orders o
+       LEFT JOIN licenses l ON l.id = o.license_id
+       LEFT JOIN beats b ON b.id = o.beat_id
+       WHERE o.order_number = ?`,
+    )
+    .get(orderNumber) as PayableOrderRow | undefined;
+  if (!row) throw new CheckoutError('Order not found.', 404, 'not_found');
+  return row;
+}
+
+/**
+ * Runs immediately before PayPal is asked to create or capture a payment, inside one
+ * write transaction. It re-checks the beat and renews the exclusive hold, so an expired
+ * checkout can never take money for a beat somebody else has bought or is buying.
+ */
+function assertOrderCanBePaid(orderNumber: string): PayableOrderRow {
+  const db = getDb();
+  return db
+    .transaction(() => {
+      releaseExpiredReservations();
+      const order = loadPayableOrder(orderNumber);
+      if (order.payment_status === 'paid' || order.payment_status === 'partially_refunded') {
+        throw new CheckoutError('This order is already paid.', 409, 'already_paid');
+      }
+      if (order.payment_status === 'refunded' || order.payment_status === 'review') {
+        throw new CheckoutError('This order can no longer be paid. Contact support and quote the order number.', 409, 'closed');
+      }
+      const nowIso = new Date().toISOString();
+
+      if (order.item_type === 'beat_license' && order.beat_id) {
+        const blocker = getPurchaseBlocker(order);
+        if (blocker) throw new CheckoutError(`${blocker.message} You have not been charged.`, 409, blocker.code);
+
+        const other = db
+          .prepare(
+            `SELECT id FROM exclusive_reservations
+             WHERE beat_id = ? AND status = 'active' AND expires_at > ? AND order_id != ? AND session_token != ?`,
+          )
+          .get(order.beat_id, nowIso, order.id, order.session_token || '');
+        if (other) {
+          throw new CheckoutError('Another artist is checking out an exclusive license for this beat. You have not been charged.', 409, 'reserved');
+        }
+
+        if (order.license_slug === 'exclusive_lease') {
+          const expires = new Date(Date.now() + RESERVATION_MS).toISOString();
+          const renewed = db
+            .prepare(`UPDATE exclusive_reservations SET expires_at = ? WHERE order_id = ? AND status = 'active'`)
+            .run(expires, order.id);
+          if (renewed.changes === 0) {
+            db.prepare(
+              `INSERT INTO exclusive_reservations (id, beat_id, order_id, session_token, status, expires_at, created_at)
+               VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+            ).run(crypto.randomUUID(), order.beat_id, order.id, order.session_token || order.id, expires, nowIso);
+          }
+        }
+      }
+
+      if (order.payment_status !== 'pending') {
+        db.prepare(`UPDATE orders SET payment_status = 'pending', updated_at = ? WHERE id = ?`).run(nowIso, order.id);
+      }
+      return order;
+    })
+    .immediate();
+}
+
+export async function createDynamicPayPalOrder(orderNumber: string) {
+  const order = assertOrderCanBePaid(orderNumber);
+  const value = order.total_usd.toFixed(2);
+  const result = await callPayPal<{ id?: string }>('POST', '/v2/checkout/orders', {
+    // One PayPal order per store order and amount, even if the button is pressed twice.
+    requestId: `create-${order.id}-${value}`,
     body: JSON.stringify({
       intent: 'CAPTURE',
       purchase_units: [
@@ -376,80 +516,230 @@ export async function createDynamicPayPalOrder(orderNumber: string) {
           reference_id: order.order_number,
           custom_id: order.order_number,
           invoice_id: order.order_number,
-          amount: {
-            currency_code: order.currency,
-            value: order.total_usd.toFixed(2),
-          },
+          description: (order.product_label || 'prod.dil0').slice(0, 127),
+          amount: { currency_code: order.currency, value },
         },
       ],
+      application_context: { brand_name: 'prod.dil0', shipping_preference: 'NO_SHIPPING', user_action: 'PAY_NOW' },
     }),
   });
-
-  if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`PayPal Create Order failed (${resp.status}): ${errText}`);
+  if (!result.ok || !result.data.id) {
+    throw new CheckoutError('PayPal could not start this payment. Nothing was charged. Please try again.', 502, 'paypal_create');
   }
-
-  const data = (await resp.json()) as { id: string };
-  db.prepare(`UPDATE orders SET paypal_order_id = ?, updated_at = ? WHERE id = ?`).run(
-    data.id,
-    new Date().toISOString(),
-    order.id,
-  );
-  return { paypalOrderId: data.id };
+  getDb()
+    .prepare(`UPDATE orders SET paypal_order_id = ?, updated_at = ? WHERE id = ?`)
+    .run(result.data.id, new Date().toISOString(), order.id);
+  return { paypalOrderId: result.data.id };
 }
 
-export async function captureAndVerifyPayPalOrder(orderNumber: string, paypalOrderId: string) {
-  const token = await getPayPalAccessToken();
-  const resp = await fetch(`${getPayPalApiBase()}/v2/checkout/orders/${encodeURIComponent(paypalOrderId)}/capture`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-  });
+interface PayPalCapture {
+  id: string;
+  status: string;
+  custom_id?: string;
+  create_time?: string;
+  amount: { currency_code: string; value: string };
+}
 
-  const payload = (await resp.json()) as {
-    id?: string;
-    status?: string;
-    purchase_units?: Array<{
-      custom_id?: string;
-      payee?: { merchant_id?: string };
-      payments?: {
-        captures?: Array<{
-          id: string;
-          status: string;
-          amount: { currency_code: string; value: string };
-        }>;
-      };
-    }>;
-  };
+interface PayPalOrderPayload {
+  id?: string;
+  status?: string;
+  purchase_units?: Array<{
+    custom_id?: string;
+    reference_id?: string;
+    payee?: { merchant_id?: string };
+    payments?: { captures?: PayPalCapture[] };
+  }>;
+}
 
-  if (!resp.ok || payload.status !== 'COMPLETED') {
-    throw new Error(`PayPal capture not completed (HTTP ${resp.status}, status=${payload.status || 'unknown'}).`);
-  }
+export type PaymentOutcome = {
+  orderId: string;
+  alreadyProcessed: boolean;
+  status: 'paid' | 'review' | 'pending';
+  receiptNumber?: string;
+};
 
+function settleFromPayPalOrder(order: PayableOrderRow, payload: PayPalOrderPayload, eventType: string): PaymentOutcome {
   const unit = payload.purchase_units?.[0];
   const capture = unit?.payments?.captures?.[0];
-  if (!capture || capture.status !== 'COMPLETED') {
-    throw new Error('PayPal capture record missing or not COMPLETED.');
-  }
+  if (!capture) throw new CheckoutError('PayPal has not completed this payment.', 402, 'not_completed');
 
-  const result = finalizeVerifiedPayment({
-    orderNumber: unit?.custom_id || orderNumber,
+  // The capture must belong to this order. The order number sent by the browser is never trusted for this.
+  const boundTo = capture.custom_id || unit?.custom_id || unit?.reference_id;
+  if (payload.id !== order.paypal_order_id || (boundTo && boundTo !== order.order_number)) {
+    throw new CheckoutError('This payment belongs to a different order. Contact support.', 409, 'order_mismatch');
+  }
+  if (capture.status === 'PENDING') return { orderId: order.id, alreadyProcessed: false, status: 'pending' };
+  if (capture.status !== 'COMPLETED') {
+    throw new CheckoutError('Your bank or PayPal declined this payment. Nothing was charged. Try another card or PayPal balance.', 402, 'declined');
+  }
+  return finalizeVerifiedPayment({
+    orderNumber: order.order_number,
     provider: 'paypal',
     transactionId: capture.id,
-    paypalOrderId: payload.id || paypalOrderId,
+    paypalOrderId: payload.id,
     amountUsd: Number(capture.amount.value),
     currency: capture.amount.currency_code,
     merchantId: unit?.payee?.merchant_id || '',
-    eventType: 'CHECKOUT.ORDER.CAPTURED',
+    capturedAt: capture.create_time,
+    eventType,
     rawPayload: payload,
     isDemo: false,
   });
+}
 
-  await sendOrderConfirmedEmails(result.orderId);
-  return result;
+/** Emails are sent after the order is committed. A mail failure is logged and retried, never thrown. */
+function sendReceiptsInBackground(outcome: PaymentOutcome): void {
+  if (outcome.status !== 'paid' || outcome.alreadyProcessed) return;
+  sendOrderConfirmedEmails(outcome.orderId).catch((err) =>
+    console.error(`[email] Receipt for order ${outcome.orderId} could not be prepared: ${(err as Error).message}`),
+  );
+}
+
+export async function captureAndVerifyPayPalOrder(orderNumber: string, paypalOrderId: string): Promise<PaymentOutcome> {
+  const known = loadPayableOrder(orderNumber);
+  if (!known.paypal_order_id || known.paypal_order_id !== paypalOrderId) {
+    throw new CheckoutError('This payment does not match the order. Start the checkout again.', 409, 'order_mismatch');
+  }
+  if (known.payment_status === 'paid') return { orderId: known.id, alreadyProcessed: true, status: 'paid' };
+
+  const order = assertOrderCanBePaid(orderNumber);
+  const result = await callPayPal<PayPalOrderPayload>('POST', `/v2/checkout/orders/${encodeURIComponent(paypalOrderId)}/capture`, {
+    requestId: `capture-${paypalOrderId}`,
+    body: '{}',
+  });
+
+  if (!result.ok) {
+    if (result.issue === 'ORDER_ALREADY_CAPTURED') return reconcilePayPalOrder(orderNumber);
+    if (result.issue === 'INSTRUMENT_DECLINED') {
+      throw new CheckoutError('That card or account was declined. Nothing was charged. Choose another way to pay.', 402, 'instrument_declined');
+    }
+    if (result.issue === 'ORDER_NOT_APPROVED') {
+      throw new CheckoutError('The payment was not approved in PayPal. Nothing was charged.', 402, 'not_approved');
+    }
+    throw new CheckoutError('PayPal could not confirm this payment yet. Check the order status before paying again.', 502, 'capture_failed');
+  }
+
+  const outcome = settleFromPayPalOrder(order, result.data, 'CHECKOUT.ORDER.CAPTURED');
+  sendReceiptsInBackground(outcome);
+  return outcome;
+}
+
+/** Asks PayPal for the real state of an order. Used after a lost response, a refresh, or by the background job. */
+export async function reconcilePayPalOrder(orderNumber: string): Promise<PaymentOutcome> {
+  const order = loadPayableOrder(orderNumber);
+  if (order.payment_status === 'paid') return { orderId: order.id, alreadyProcessed: true, status: 'paid' };
+  if (!order.paypal_order_id || !isOrdersApiEnabled()) return { orderId: order.id, alreadyProcessed: true, status: 'pending' };
+  const result = await callPayPal<PayPalOrderPayload>('GET', `/v2/checkout/orders/${encodeURIComponent(order.paypal_order_id)}`);
+  if (!result.ok || result.data.status !== 'COMPLETED') return { orderId: order.id, alreadyProcessed: true, status: 'pending' };
+  const outcome = settleFromPayPalOrder(order, result.data, 'CHECKOUT.ORDER.RECONCILED');
+  sendReceiptsInBackground(outcome);
+  return outcome;
+}
+
+export function cancelPendingOrder(orderNumber: string): boolean {
+  const db = getDb();
+  return db
+    .transaction(() => {
+      const nowIso = new Date().toISOString();
+      const res = db
+        .prepare(`UPDATE orders SET payment_status = 'cancelled', updated_at = ? WHERE order_number = ? AND payment_status = 'pending' AND customer_reported_at IS NULL`)
+        .run(nowIso, orderNumber);
+      if (res.changes === 0) return false;
+      db.prepare(
+        `UPDATE exclusive_reservations SET status = 'released' WHERE status = 'active' AND order_id = (SELECT id FROM orders WHERE order_number = ?)`,
+      ).run(orderNumber);
+      return true;
+    })
+    .immediate();
+}
+
+/**
+ * Hosted Buttons cannot carry the store's order number, so the buyer can hand over the PayPal
+ * transaction ID. This only flags the order for review. It never marks anything as paid.
+ */
+export async function reportHostedPayment(orderNumber: string, transactionId: string): Promise<void> {
+  const db = getDb();
+  const nowIso = new Date().toISOString();
+  const order = db
+    .transaction(() => {
+      const row = db
+        .prepare(`SELECT id, payment_status, customer_name, customer_reported_at, total_usd FROM orders WHERE order_number = ?`)
+        .get(orderNumber) as
+        | { id: string; payment_status: string; customer_name: string; customer_reported_at: string | null; total_usd: number }
+        | undefined;
+      if (!row) throw new CheckoutError('Order not found.', 404, 'not_found');
+      if (row.payment_status !== 'pending') throw new CheckoutError('This order is not waiting for a payment.', 409, 'not_pending');
+      const used = db.prepare(`SELECT 1 FROM payment_transactions WHERE transaction_id = ?`).get(transactionId);
+      if (used) throw new CheckoutError('That transaction ID is already linked to another order. Check the ID in your PayPal receipt.', 409, 'tx_used');
+      db.prepare(`UPDATE orders SET customer_reported_tx = ?, customer_reported_at = COALESCE(customer_reported_at, ?), updated_at = ? WHERE id = ?`).run(
+        transactionId,
+        nowIso,
+        nowIso,
+        row.id,
+      );
+      // Hold an exclusive for one day so it is not sold twice while the producer checks PayPal.
+      if (!row.customer_reported_at) {
+        db.prepare(`UPDATE exclusive_reservations SET expires_at = ? WHERE order_id = ? AND status = 'active'`).run(
+          new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+          row.id,
+        );
+      }
+      return row;
+    })
+    .immediate();
+
+  const cfg = getEmailConfig();
+  if (cfg.adminEmail && !order.customer_reported_at) {
+    await sendServiceNotificationEmail({
+      orderNumber,
+      orderId: order.id,
+      serviceProjectId: '',
+      recipientEmail: cfg.adminEmail,
+      eventType: 'payment_reported',
+      subject: `Check payment for order #${orderNumber}`,
+      headline: 'A customer reported a payment',
+      message: `${order.customer_name} reports paying $${order.total_usd.toFixed(2)} for order #${orderNumber}.\nPayPal transaction ID: ${transactionId}\n\nFind it in PayPal, then confirm it under Orders in the admin. The files stay locked until you do.`,
+    }).catch(() => undefined);
+  }
+}
+
+/** Administrator confirmation of a hosted-button payment, checked against PayPal whenever credentials exist. */
+export async function confirmPaymentByAdmin(orderNumber: string, transactionId: string, attestedAmount: number): Promise<PaymentOutcome> {
+  const order = loadPayableOrder(orderNumber);
+  let amount = attestedAmount;
+  let currency = order.currency;
+  let capturedAt: string | undefined;
+  let raw: unknown = { attestedBy: 'admin', attestedAmount };
+
+  if (isOrdersApiEnabled()) {
+    const result = await callPayPal<PayPalCapture>('GET', `/v2/payments/captures/${encodeURIComponent(transactionId)}`);
+    if (!result.ok) throw new CheckoutError('PayPal does not know this transaction ID for your account.', 422, 'tx_unknown');
+    if (result.data.status !== 'COMPLETED') throw new CheckoutError(`PayPal reports this payment as ${result.data.status}, not completed.`, 422, 'tx_incomplete');
+    if (result.data.custom_id && result.data.custom_id !== orderNumber) {
+      throw new CheckoutError(`This transaction belongs to order ${result.data.custom_id}.`, 409, 'order_mismatch');
+    }
+    amount = Number(result.data.amount.value);
+    currency = result.data.amount.currency_code;
+    capturedAt = result.data.create_time;
+    raw = result.data;
+  }
+  if (Math.abs(amount - order.total_usd) > 0.01 || currency !== order.currency) {
+    throw new CheckoutError(`The amount does not match. This order is for $${order.total_usd.toFixed(2)} ${order.currency}.`, 422, 'amount_mismatch');
+  }
+
+  const outcome = finalizeVerifiedPayment({
+    orderNumber,
+    provider: 'paypal',
+    transactionId,
+    amountUsd: amount,
+    currency,
+    capturedAt,
+    eventType: isOrdersApiEnabled() ? 'ADMIN.VERIFIED.WITH.PAYPAL' : 'ADMIN.CONFIRMED.MANUALLY',
+    rawPayload: raw,
+    isDemo: false,
+  });
+  sendReceiptsInBackground(outcome);
+  return outcome;
 }
 
 export function finalizeVerifiedPayment(params: {
@@ -460,25 +750,28 @@ export function finalizeVerifiedPayment(params: {
   amountUsd: number;
   currency: string;
   merchantId?: string;
+  capturedAt?: string;
   eventType: string;
   rawPayload: unknown;
   isDemo: boolean;
-}) {
+}): PaymentOutcome {
   const db = getDb();
   const nowIso = new Date().toISOString();
 
-  const tx = db.transaction(() => {
-    // 1. Duplicate transaction idempotency check
+  const tx = db.transaction((): PaymentOutcome => {
     const existingTx = db
-      .prepare(`SELECT order_id FROM payment_transactions WHERE transaction_id = ?`)
-      .get(params.transactionId) as { order_id: string } | undefined;
+      .prepare(`SELECT pt.order_id, pt.status, o.order_number FROM payment_transactions pt JOIN orders o ON o.id = pt.order_id WHERE pt.transaction_id = ?`)
+      .get(params.transactionId) as { order_id: string; status: string; order_number: string } | undefined;
     if (existingTx) {
-      return { orderId: existingTx.order_id, alreadyProcessed: true };
+      if (existingTx.order_number !== params.orderNumber) {
+        throw new CheckoutError(`This transaction is already linked to order ${existingTx.order_number}.`, 409, 'tx_used');
+      }
+      return { orderId: existingTx.order_id, alreadyProcessed: true, status: existingTx.status === 'COMPLETED' ? 'paid' : 'review' };
     }
 
     const order = db
       .prepare(
-        `SELECT o.*, l.slug as license_slug, l.name as license_name, b.title as beat_title, b.status as beat_status
+        `SELECT o.*, l.slug as license_slug, b.status as beat_status, b.exclusive_sold_at as beat_sold_at, b.exclusive_order_id
          FROM orders o
          LEFT JOIN licenses l ON l.id = o.license_id
          LEFT JOIN beats b ON b.id = o.beat_id
@@ -490,85 +783,85 @@ export function finalizeVerifiedPayment(params: {
           order_number: string;
           item_type: 'beat_license' | 'service';
           beat_id: string | null;
-          beat_title?: string;
           beat_status?: string;
-          license_id: string | null;
+          beat_sold_at?: string | null;
           license_slug?: string;
-          license_name?: string;
           service_slug: 'mix_master' | 'custom_beat' | null;
-          customer_name: string;
           customer_email: string;
           total_usd: number;
           currency: string;
           payment_status: string;
+          discount_code: string | null;
         }
       | undefined;
+    if (!order) throw new CheckoutError(`Order ${params.orderNumber} not found.`, 404, 'not_found');
 
-    if (!order) {
-      throw new Error(`Order ${params.orderNumber} not found.`);
-    }
+    const recordTransaction = (status: 'COMPLETED' | 'REVIEW') =>
+      db
+        .prepare(
+          `INSERT INTO payment_transactions (id, order_id, provider, transaction_id, event_type, amount_usd, currency, status, merchant_id, raw_payload_json, verified_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          crypto.randomUUID(),
+          order.id,
+          params.provider,
+          params.transactionId,
+          params.eventType,
+          params.amountUsd,
+          params.currency,
+          status,
+          params.merchantId || '',
+          JSON.stringify(params.rawPayload),
+          nowIso,
+          nowIso,
+        );
 
-    if (order.payment_status === 'paid') {
-      return { orderId: order.id, alreadyProcessed: true };
-    }
+    /**
+     * Money has arrived but the order must not be fulfilled automatically. Throwing here would
+     * leave no trace of the payment, so it is stored and put in front of the administrator.
+     */
+    const holdForReview = (reason: string): PaymentOutcome => {
+      recordTransaction('REVIEW');
+      const keepPaid = order.payment_status === 'paid' || order.payment_status === 'partially_refunded';
+      db.prepare(
+        `UPDATE orders SET payment_status = ?, review_reason = ?, paypal_capture_id = COALESCE(paypal_capture_id, ?), updated_at = ? WHERE id = ?`,
+      ).run(keepPaid ? order.payment_status : 'review', reason, params.transactionId, nowIso, order.id);
+      db.prepare(`UPDATE exclusive_reservations SET status = 'released' WHERE order_id = ? AND status = 'active'`).run(order.id);
+      logAdminAudit(db, 'PAYMENT_HELD_FOR_REVIEW', 'order', order.id, { orderNumber: order.order_number, transactionId: params.transactionId, reason });
+      return { orderId: order.id, alreadyProcessed: false, status: 'review' };
+    };
 
-    // 2. Amount, currency & merchant validation
-    if (params.currency.toUpperCase() !== order.currency.toUpperCase()) {
-      throw new Error(`Currency mismatch: expected ${order.currency}, got ${params.currency}`);
+    if (order.payment_status === 'paid' || order.payment_status === 'partially_refunded') {
+      return holdForReview('A second payment arrived for an order that was already paid. Refund the duplicate in PayPal.');
     }
-    if (Math.abs(params.amountUsd - order.total_usd) > 0.01) {
-      throw new Error(`Amount mismatch: expected $${order.total_usd.toFixed(2)}, got $${params.amountUsd.toFixed(2)}`);
+    if (order.payment_status === 'refunded') {
+      return holdForReview('A payment arrived for an order that was already refunded.');
+    }
+    if (params.currency.toUpperCase() !== order.currency.toUpperCase() || Math.abs(params.amountUsd - order.total_usd) > 0.01) {
+      return holdForReview(`Expected ${order.total_usd.toFixed(2)} ${order.currency}, received ${params.amountUsd.toFixed(2)} ${params.currency}.`);
     }
     const configuredMerchantId = process.env.PAYPAL_MERCHANT_ID?.trim();
     if (configuredMerchantId && params.merchantId && params.merchantId !== configuredMerchantId) {
-      throw new Error(`Merchant ID mismatch.`);
+      throw new CheckoutError('This payment was made to a different PayPal account.', 409, 'merchant_mismatch');
+    }
+    if (order.item_type === 'beat_license' && order.beat_status === 'sold_exclusively') {
+      const paidBeforeSale = Boolean(params.capturedAt && order.beat_sold_at && params.capturedAt < order.beat_sold_at);
+      if (order.license_slug === 'exclusive_lease' || !paidBeforeSale) {
+        return holdForReview('The beat was sold exclusively to someone else before this payment arrived. Refund it in PayPal.');
+      }
     }
 
-    // 3. Exclusive collision guard
-    if (
-      order.item_type === 'beat_license' &&
-      order.license_slug === 'exclusive_lease' &&
-      order.beat_status === 'sold_exclusively'
-    ) {
-      throw new Error('This beat was already sold exclusively before this payment settled. Manual review required.');
+    recordTransaction('COMPLETED');
+    db.prepare(
+      `UPDATE orders SET payment_method = ?, payment_status = 'paid', review_reason = NULL, paypal_order_id = COALESCE(?, paypal_order_id), paypal_capture_id = ?, is_demo = ?, paid_at = ?, updated_at = ? WHERE id = ?`,
+    ).run(params.provider, params.paypalOrderId || null, params.transactionId, params.isDemo ? 1 : 0, nowIso, nowIso, order.id);
+    if (order.discount_code) {
+      db.prepare(`UPDATE discount_codes SET used_count = used_count + 1, updated_at = ? WHERE code = ?`).run(nowIso, order.discount_code);
     }
 
-    // 4. Record transaction & mark order paid
-    db.prepare(
-      `INSERT INTO payment_transactions (id, order_id, provider, transaction_id, event_type, amount_usd, currency, status, merchant_id, raw_payload_json, verified_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?)`,
-    ).run(
-      crypto.randomUUID(),
-      order.id,
-      params.provider,
-      params.transactionId,
-      params.eventType,
-      params.amountUsd,
-      params.currency,
-      params.merchantId || '',
-      JSON.stringify(params.rawPayload),
-      nowIso,
-      nowIso,
-    );
-
-    db.prepare(
-      `UPDATE orders SET payment_method = ?, payment_status = 'paid', paypal_order_id = COALESCE(?, paypal_order_id), paypal_capture_id = ?, is_demo = ?, paid_at = ?, updated_at = ? WHERE id = ?`,
-    ).run(
-      params.provider,
-      params.paypalOrderId || null,
-      params.transactionId,
-      params.isDemo ? 1 : 0,
-      nowIso,
-      nowIso,
-      order.id,
-    );
-
-    // 5. Issue Receipt
     const receiptNumber = generateReceiptNumber(db);
-    db.prepare(
-      `INSERT OR IGNORE INTO receipts (id, receipt_number, order_id, issued_at, snapshot_json)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(
+    db.prepare(`INSERT OR IGNORE INTO receipts (id, receipt_number, order_id, issued_at, snapshot_json) VALUES (?, ?, ?, ?, ?)`).run(
       crypto.randomUUID(),
       receiptNumber,
       order.id,
@@ -583,29 +876,33 @@ export function finalizeVerifiedPayment(params: {
       }),
     );
 
-    // 6. Fulfillment by product type
     if (order.item_type === 'beat_license' && order.beat_id) {
-      const downloadToken = crypto.randomBytes(24).toString('hex');
-      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-
       db.prepare(
         `INSERT INTO download_entitlements (id, order_id, beat_id, customer_email, token, mp3_allowed, wav_allowed, zip_allowed, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, 1, 1, 1, ?, ?)`,
-      ).run(crypto.randomUUID(), order.id, order.beat_id, order.customer_email, downloadToken, expiresAt, nowIso);
+      ).run(
+        crypto.randomUUID(),
+        order.id,
+        order.beat_id,
+        order.customer_email,
+        crypto.randomBytes(24).toString('hex'),
+        new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        nowIso,
+      );
 
       if (order.license_slug === 'exclusive_lease') {
         db.prepare(
-          `UPDATE beats SET status = 'sold_exclusively', exclusive_order_id = ?, exclusive_sold_at = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE beats SET status = 'sold_exclusively', featured = 0, exclusive_order_id = ?, exclusive_sold_at = ?, updated_at = ? WHERE id = ?`,
         ).run(order.id, nowIso, nowIso, order.beat_id);
-
+        // Version 2 let a duplicated listing point at the same master files. Take those down with the original.
         db.prepare(
-          `UPDATE exclusive_reservations SET status = 'converted' WHERE order_id = ?`,
-        ).run(order.id);
-
+          `UPDATE beats SET status = 'archived', archived_at = ?, updated_at = ?
+           WHERE id != ? AND status IN ('published', 'draft') AND private_wav_path != '' AND private_wav_path = (SELECT private_wav_path FROM beats WHERE id = ?)`,
+        ).run(nowIso, nowIso, order.beat_id, order.beat_id);
+        db.prepare(`UPDATE exclusive_reservations SET status = 'converted' WHERE order_id = ?`).run(order.id);
         db.prepare(
           `UPDATE exclusive_reservations SET status = 'released' WHERE beat_id = ? AND order_id != ? AND status = 'active'`,
         ).run(order.beat_id, order.id);
-
         logAdminAudit(db, 'EXCLUSIVE_BEAT_SOLD', 'beat', order.beat_id, {
           orderNumber: order.order_number,
           transactionId: params.transactionId,
@@ -613,140 +910,225 @@ export function finalizeVerifiedPayment(params: {
         });
       }
     } else if (order.item_type === 'service') {
-      const nextStatus =
-        order.service_slug === 'mix_master' ? 'Awaiting Customer Files' : 'Payment Confirmed';
-      db.prepare(`UPDATE service_projects SET status = ?, updated_at = ? WHERE order_id = ?`).run(
-        nextStatus,
-        nowIso,
-        order.id,
-      );
+      const hasFiles = db.prepare(`SELECT 1 FROM customer_uploads WHERE order_id = ? LIMIT 1`).get(order.id);
+      const nextStatus = order.service_slug === 'mix_master' && !hasFiles ? 'Awaiting Customer Files' : 'Payment Confirmed';
+      db.prepare(`UPDATE service_projects SET status = ?, updated_at = ? WHERE order_id = ?`).run(nextStatus, nowIso, order.id);
     }
 
-    return { orderId: order.id, alreadyProcessed: false, receiptNumber };
+    return { orderId: order.id, alreadyProcessed: false, status: 'paid', receiptNumber };
   });
 
   return tx.immediate();
 }
 
-export async function verifyAndHandlePayPalWebhook(headers: Record<string, string | string[] | undefined>, body: unknown) {
-  const db = getDb();
-  const payload = body as {
-    id?: string;
-    event_type?: string;
-    resource?: {
-      id?: string;
-      status?: string;
-      custom_id?: string;
-      invoice_id?: string;
-      amount?: { value?: string; currency_code?: string };
-      supplementary_data?: { related_ids?: { order_id?: string } };
-    };
-  };
+interface PayPalWebhookResource {
+  id?: string;
+  status?: string;
+  custom_id?: string;
+  invoice_id?: string;
+  create_time?: string;
+  amount?: { value?: string; currency_code?: string };
+  payee?: { merchant_id?: string };
+  seller_payable_breakdown?: { total_refunded_amount?: { value?: string } };
+  supplementary_data?: { related_ids?: { order_id?: string; capture_id?: string } };
+  links?: Array<{ rel?: string; href?: string }>;
+}
 
-  const eventId = payload?.id || crypto.randomUUID();
-  const eventType = payload?.event_type || 'UNKNOWN';
+function findOrderForResource(resource: PayPalWebhookResource) {
+  const captureFromLink = resource.links?.find((l) => l.rel === 'up')?.href?.match(/captures\/([^/?]+)/)?.[1];
+  return getDb()
+    .prepare(
+      `SELECT id, order_number, customer_email, item_type, total_usd, payment_status, paypal_capture_id FROM orders
+       WHERE order_number = @number OR (@orderId != '' AND paypal_order_id = @orderId) OR (@captureId != '' AND paypal_capture_id = @captureId)
+       ORDER BY (order_number = @number) DESC LIMIT 1`,
+    )
+    .get({
+      number: resource.custom_id || resource.invoice_id || '',
+      orderId: resource.supplementary_data?.related_ids?.order_id || '',
+      captureId: resource.supplementary_data?.related_ids?.capture_id || captureFromLink || resource.id || '',
+    }) as
+    | {
+        id: string;
+        order_number: string;
+        customer_email: string;
+        item_type: string;
+        total_usd: number;
+        payment_status: string;
+        paypal_capture_id: string | null;
+      }
+    | undefined;
+}
+
+async function applyRefund(resource: PayPalWebhookResource, eventType: string): Promise<'processed' | 'unmatched'> {
+  const db = getDb();
+  const order = findOrderForResource(resource);
+  if (!order) return 'unmatched';
   const nowIso = new Date().toISOString();
 
-  // Duplicate webhook idempotency guard
-  const existingEvent = db.prepare(`SELECT id, status FROM webhook_events WHERE event_id = ?`).get(eventId) as
-    | { id: string; status: string }
-    | undefined;
-  if (existingEvent) {
-    return { duplicate: true, status: existingEvent.status };
+  // Refunding a duplicate or misdirected capture must not cancel the legitimate one.
+  const captureId = resource.supplementary_data?.related_ids?.capture_id || resource.links?.find((l) => l.rel === 'up')?.href?.match(/captures\/([^/?]+)/)?.[1];
+  const refundedTx = captureId
+    ? (db.prepare(`SELECT status FROM payment_transactions WHERE transaction_id = ?`).get(captureId) as { status: string } | undefined)
+    : undefined;
+  if (refundedTx?.status === 'REVIEW') {
+    db.prepare(`UPDATE payment_transactions SET status = 'REFUNDED' WHERE transaction_id = ?`).run(captureId);
+    db.prepare(
+      `UPDATE orders SET review_reason = NULL, payment_status = CASE WHEN payment_status = 'review' THEN 'refunded' ELSE payment_status END, updated_at = ? WHERE id = ?`,
+    ).run(nowIso, order.id);
+    logAdminAudit(db, 'REVIEW_PAYMENT_REFUNDED', 'order', order.id, { captureId });
+    return 'processed';
   }
+
+  const thisRefund = Number(resource.amount?.value || 0);
+  const totalReported = Number(resource.seller_payable_breakdown?.total_refunded_amount?.value || 0);
+  const full = eventType === 'PAYMENT.CAPTURE.REVERSED';
+  const previous = (db.prepare(`SELECT refunded_usd FROM orders WHERE id = ?`).get(order.id) as { refunded_usd: number }).refunded_usd;
+  const refunded = full ? order.total_usd : Math.min(order.total_usd, totalReported || previous + thisRefund);
+  const isFull = refunded >= order.total_usd - 0.01;
+
+  db.transaction(() => {
+    db.prepare(`UPDATE orders SET payment_status = ?, refunded_usd = ?, updated_at = ? WHERE id = ?`).run(
+      isFull ? 'refunded' : 'partially_refunded',
+      refunded,
+      nowIso,
+      order.id,
+    );
+    if (isFull) {
+      db.prepare(`UPDATE download_entitlements SET revoked = 1 WHERE order_id = ?`).run(order.id);
+      db.prepare(`UPDATE service_projects SET status = 'Refunded', updated_at = ? WHERE order_id = ?`).run(nowIso, order.id);
+    }
+    // An exclusively sold beat is never relisted automatically after a refund. The administrator decides.
+    logAdminAudit(db, isFull ? 'ORDER_REFUNDED' : 'ORDER_PARTIALLY_REFUNDED', 'order', order.id, { refunded, eventType });
+  }).immediate();
+
+  const cfg = getEmailConfig();
+  await sendServiceNotificationEmail({
+    orderNumber: order.order_number,
+    orderId: order.id,
+    serviceProjectId: '',
+    recipientEmail: order.customer_email,
+    eventType: 'refund_confirmation',
+    subject: `Refund for order #${order.order_number}`,
+    headline: isFull ? 'Your order was refunded' : 'Your order was partly refunded',
+    message: isFull
+      ? `$${refunded.toFixed(2)} was refunded for order #${order.order_number}. The download links and license for this order are no longer active. Questions: ${cfg.supportEmail}.`
+      : `$${refunded.toFixed(2)} of $${order.total_usd.toFixed(2)} was refunded for order #${order.order_number}. Your downloads and license stay active. Questions: ${cfg.supportEmail}.`,
+  }).catch(() => undefined);
+  return 'processed';
+}
+
+/** Statuses that mean an event was fully handled. 'verified' is what version 2 stored on success. */
+const DONE_STATUSES = new Set(['processed', 'verified', 'ignored', 'unmatched']);
+
+export async function verifyAndHandlePayPalWebhook(
+  headers: Record<string, string | string[] | undefined>,
+  body: unknown,
+  rawBody?: string,
+) {
+  const db = getDb();
+  const payload = (body || {}) as { id?: string; event_type?: string; resource?: PayPalWebhookResource };
+  const eventId = String(payload.id || '');
+  const eventType = String(payload.event_type || 'UNKNOWN').slice(0, 120);
+  const nowIso = new Date().toISOString();
+
+  /**
+   * Rejected calls are logged under a random ID. Storing them under the event ID they claim
+   * would let a forged request block the genuine event that PayPal sends later.
+   */
+  const logRejected = (status: string) => {
+    db.prepare(
+      `INSERT INTO webhook_events (id, provider, event_id, event_type, verified, status, payload_json, created_at)
+       VALUES (?, 'paypal', ?, ?, 0, ?, ?, ?)`,
+    ).run(crypto.randomUUID(), `rejected:${crypto.randomUUID()}`, eventType, status, JSON.stringify({ claimed_event_id: eventId.slice(0, 120) }), nowIso);
+    db.prepare(
+      `DELETE FROM webhook_events WHERE verified = 0 AND id NOT IN (SELECT id FROM webhook_events WHERE verified = 0 ORDER BY created_at DESC LIMIT 200)`,
+    ).run();
+  };
 
   const webhookId = process.env.PAYPAL_WEBHOOK_ID?.trim();
-  const clientSecret = process.env.PAYPAL_CLIENT_SECRET?.trim();
-  if (!webhookId || !clientSecret) {
-    db.prepare(
-      `INSERT INTO webhook_events (id, provider, event_id, event_type, verified, status, payload_json, created_at)
-       VALUES (?, 'paypal', ?, ?, 0, 'rejected_missing_credentials', ?, ?)`,
-    ).run(crypto.randomUUID(), eventId, eventType, JSON.stringify(payload), nowIso);
-    throw Object.assign(new Error('PayPal webhook credentials not configured on server.'), { statusCode: 503 });
+  if (!webhookId || !process.env.PAYPAL_CLIENT_SECRET?.trim()) {
+    logRejected('rejected_missing_credentials');
+    throw Object.assign(new Error('Webhook verification is not configured.'), { statusCode: 503 });
   }
+  if (!eventId) throw Object.assign(new Error('Missing event ID.'), { statusCode: 400 });
 
-  // Official PayPal webhook signature verification API
-  const accessToken = await getPayPalAccessToken();
-  const verifyResp = await fetch(`${getPayPalApiBase()}/v1/notifications/verify-webhook-signature`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      auth_algo: headers['paypal-auth-algo'],
-      cert_url: headers['paypal-cert-url'],
-      transmission_id: headers['paypal-transmission-id'],
-      transmission_sig: headers['paypal-transmission-sig'],
-      transmission_time: headers['paypal-transmission-time'],
-      webhook_id: webhookId,
-      webhook_event: payload,
-    }),
+  const header = (name: string) => String(headers[name] || '');
+  const envelope = {
+    auth_algo: header('paypal-auth-algo'),
+    cert_url: header('paypal-cert-url'),
+    transmission_id: header('paypal-transmission-id'),
+    transmission_sig: header('paypal-transmission-sig'),
+    transmission_time: header('paypal-transmission-time'),
+    webhook_id: webhookId,
+  };
+  if (!envelope.transmission_sig || !envelope.transmission_id) {
+    logRejected('invalid_signature');
+    throw Object.assign(new Error('Invalid webhook signature.'), { statusCode: 401 });
+  }
+  // The event is forwarded byte for byte: re-serialising it can change numbers or escapes and break the signature.
+  const verification = await callPayPal<{ verification_status?: string }>('POST', '/v1/notifications/verify-webhook-signature', {
+    body: `${JSON.stringify(envelope).slice(0, -1)},"webhook_event":${rawBody || JSON.stringify(payload)}}`,
   });
+  if (!verification.ok) throw Object.assign(new Error('Signature check is temporarily unavailable.'), { statusCode: 503 });
+  if (verification.data.verification_status !== 'SUCCESS') {
+    logRejected('invalid_signature');
+    throw Object.assign(new Error('Invalid webhook signature.'), { statusCode: 401 });
+  }
 
-  const verifyJson = (await verifyResp.json()) as { verification_status?: string };
-  const verified = verifyResp.ok && verifyJson.verification_status === 'SUCCESS';
-
-  if (!verified) {
+  const existing = db.prepare(`SELECT id, status FROM webhook_events WHERE event_id = ?`).get(eventId) as { id: string; status: string } | undefined;
+  if (existing && DONE_STATUSES.has(existing.status)) return { duplicate: true, status: existing.status };
+  if (existing) {
+    db.prepare(`UPDATE webhook_events SET status = 'processing', attempts = attempts + 1 WHERE id = ?`).run(existing.id);
+  } else {
     db.prepare(
       `INSERT INTO webhook_events (id, provider, event_id, event_type, verified, status, payload_json, created_at)
-       VALUES (?, 'paypal', ?, ?, 0, 'invalid_signature', ?, ?)`,
+       VALUES (?, 'paypal', ?, ?, 1, 'processing', ?, ?)`,
     ).run(crypto.randomUUID(), eventId, eventType, JSON.stringify(payload), nowIso);
-    throw Object.assign(new Error('Invalid PayPal webhook signature.'), { statusCode: 401 });
   }
+  const finish = (status: string, error: string | null = null) =>
+    db.prepare(`UPDATE webhook_events SET status = ?, error_message = ?, processed_at = ? WHERE event_id = ?`).run(status, error, new Date().toISOString(), eventId);
 
-  db.prepare(
-    `INSERT INTO webhook_events (id, provider, event_id, event_type, verified, status, payload_json, processed_at, created_at)
-     VALUES (?, 'paypal', ?, ?, 1, 'verified', ?, ?, ?)`,
-  ).run(crypto.randomUUID(), eventId, eventType, JSON.stringify(payload), nowIso, nowIso);
+  try {
+    const resource = payload.resource || {};
+    let status: 'processed' | 'ignored' | 'unmatched' = 'ignored';
 
-  const resource = payload.resource || {};
-  const orderNumber = resource.custom_id || resource.invoice_id || '';
-
-  if (eventType === 'PAYMENT.CAPTURE.COMPLETED' && orderNumber) {
-    const result = finalizeVerifiedPayment({
-      orderNumber,
-      provider: 'paypal',
-      transactionId: resource.id || eventId,
-      paypalOrderId: resource.supplementary_data?.related_ids?.order_id,
-      amountUsd: Number(resource.amount?.value || 0),
-      currency: resource.amount?.currency_code || 'USD',
-      eventType,
-      rawPayload: payload,
-      isDemo: false,
-    });
-    await sendOrderConfirmedEmails(result.orderId);
-  } else if (eventType === 'PAYMENT.CAPTURE.REFUNDED' && orderNumber) {
-    // Handle refunds safely: never auto-relist an exclusively sold beat without admin review!
-    const order = db
-      .prepare(`SELECT id, customer_email, item_type FROM orders WHERE order_number = ?`)
-      .get(orderNumber) as { id: string; customer_email: string; item_type: string } | undefined;
-    if (order) {
-      db.prepare(`UPDATE orders SET payment_status = 'refunded', updated_at = ? WHERE id = ?`).run(nowIso, order.id);
-      db.prepare(`UPDATE download_entitlements SET revoked = 1 WHERE order_id = ?`).run(order.id);
-      if (order.item_type === 'service') {
-        db.prepare(`UPDATE service_projects SET status = 'Refunded', updated_at = ? WHERE order_id = ?`).run(
-          nowIso,
-          order.id,
-        );
+    if (eventType === 'PAYMENT.CAPTURE.COMPLETED') {
+      const order = findOrderForResource(resource);
+      if (!order || !resource.id) {
+        // Typical for Hosted Buttons, which carry no order number. The administrator links it by hand.
+        status = 'unmatched';
+      } else {
+        const outcome = finalizeVerifiedPayment({
+          orderNumber: order.order_number,
+          provider: 'paypal',
+          transactionId: resource.id,
+          paypalOrderId: resource.supplementary_data?.related_ids?.order_id,
+          amountUsd: Number(resource.amount?.value || 0),
+          currency: resource.amount?.currency_code || '',
+          merchantId: resource.payee?.merchant_id,
+          capturedAt: resource.create_time,
+          eventType,
+          rawPayload: payload,
+          isDemo: false,
+        });
+        sendReceiptsInBackground(outcome);
+        status = 'processed';
       }
-      logAdminAudit(db, 'ORDER_REFUNDED_WEBHOOK', 'order', order.id, {
-        orderNumber,
-        note: 'Exclusively sold beats are NOT auto-relisted after refund.',
-      });
-      const cfg = getEmailConfig();
-      await sendServiceNotificationEmail({
-        orderNumber,
-        orderId: order.id,
-        serviceProjectId: '',
-        recipientEmail: order.customer_email,
-        eventType: 'refund_confirmation',
-        subject: `Refund confirmation for order #${orderNumber} — prod.dil0`,
-        headline: 'Refund Processed',
-        message: `A refund has been recorded for order #${orderNumber}. Associated download access has been deactivated. Contact ${cfg.supportEmail} for assistance.`,
-      });
+    } else if (eventType === 'PAYMENT.CAPTURE.REFUNDED' || eventType === 'PAYMENT.CAPTURE.REVERSED') {
+      status = await applyRefund(resource, eventType);
+    } else if (eventType === 'PAYMENT.CAPTURE.DENIED' || eventType === 'PAYMENT.CAPTURE.DECLINED') {
+      const order = findOrderForResource(resource);
+      status = order ? 'processed' : 'unmatched';
+      if (order?.payment_status === 'pending') {
+        db.prepare(`UPDATE orders SET payment_status = 'failed', updated_at = ? WHERE id = ?`).run(nowIso, order.id);
+        db.prepare(`UPDATE exclusive_reservations SET status = 'released' WHERE order_id = ? AND status = 'active'`).run(order.id);
+      }
     }
+    finish(status);
+    return { duplicate: false, verified: true, eventType, status };
+  } catch (err) {
+    // Not marked as done, so PayPal's automatic retry gets another chance.
+    finish('failed', (err as Error).message.slice(0, 500));
+    throw Object.assign(new Error('The event could not be processed.'), { statusCode: 500 });
   }
-
-  return { duplicate: false, verified: true, eventType };
 }

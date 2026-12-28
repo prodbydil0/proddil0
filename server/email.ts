@@ -89,10 +89,9 @@ function loadBeatReceiptTemplate(): string {
   if (cachedReceiptTemplate) return cachedReceiptTemplate;
   const candidatePath = path.resolve(
     process.cwd(),
-    'public',
-    'assets',
-    'aistudio',
-    'prod-dil0-receipt_917bc9eb.html',
+    'server',
+    'templates',
+    'receipt.html',
   );
   try {
     if (fs.existsSync(candidatePath)) {
@@ -944,7 +943,8 @@ export async function sendServiceNotificationEmail(params: {
     | 'customer_file_submission'
     | 'service_status_update'
     | 'service_completed_delivery'
-    | 'refund_confirmation';
+    | 'refund_confirmation'
+    | 'payment_reported';
   subject: string;
   headline: string;
   message: string;

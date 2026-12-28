@@ -13,6 +13,11 @@ process.env.DATABASE_PATH = TEST_DB;
 process.env.STORAGE_DIR = TEST_STORAGE;
 process.env.ADMIN_NOTIFICATION_EMAIL = 'producer-test@gmail.com';
 process.env.ADMIN_PASSWORD = 'TestAdminPassword2026!';
+process.env.PUBLIC_UPLOADS_DIR = path.resolve(process.cwd(), 'storage/test-uploads');
+// A developer's own .env must not decide how these tests behave.
+process.env.PAYPAL_CLIENT_SECRET = '';
+process.env.RESEND_API_KEY = '';
+process.env.BREVO_API_KEY = '';
 
 for (const suffix of ['', '-wal', '-shm']) {
   const f = `${TEST_DB}${suffix}`;
@@ -29,12 +34,14 @@ const port = (server.address() as { port: number }).port;
 const baseUrl = `http://127.0.0.1:${port}`;
 
 let passed = 0;
+let failed = 0;
 async function test(name: string, fn: () => Promise<void>) {
   try {
     await fn();
     passed++;
     console.log(`PASS: ${name}`);
   } catch (err) {
+    failed++;
     console.error(`FAIL: ${name}`);
     console.error(err);
     process.exitCode = 1;
@@ -42,16 +49,17 @@ async function test(name: string, fn: () => Promise<void>) {
 }
 
 try {
-  await test('Public config exposes 2 licenses, 2 services, Emerald/Rose defaults, and NO demo mode flag', async () => {
+  await test('Public config exposes 2 licenses, 2 services, the Obsidian default theme, and NO demo mode flag', async () => {
     const r = await fetch(`${baseUrl}/api/config`);
     assert.strictEqual(r.status, 200);
     const data = await r.json();
     assert.strictEqual(data.licenses.length, 2);
     assert.strictEqual(data.services.length, 2);
     assert.strictEqual(data.site.demo_mode_enabled, undefined);
-    assert.strictEqual(data.site.bg_color, '#040D09');
-    assert.strictEqual(data.site.accent_color, '#10B981');
-    assert.strictEqual(data.site.secondary_accent_color, '#F472B6');
+    // New stores start with version 3's theme. Forest Emerald & Rose stays selectable (see platform-tests.ts).
+    assert.strictEqual(data.site.bg_color, '#080808');
+    assert.strictEqual(data.site.accent_color, '#C8FF00');
+    assert.strictEqual(data.site.secondary_accent_color, '#B31220');
 
     const basic = data.licenses.find((l: { slug: string }) => l.slug === 'basic_lease');
     const excl = data.licenses.find((l: { slug: string }) => l.slug === 'exclusive_lease');
@@ -101,7 +109,6 @@ try {
     assert.strictEqual(cfgAfter.site.hero_headline, 'Custom Updated Studio Headline.');
     assert.strictEqual(cfgAfter.site.nav_licenses_label, 'Pricing & Licenses');
     assert.strictEqual(cfgAfter.site.show_vault_section, undefined);
-    assert.strictEqual(cfgAfter.site.show_about_section, undefined);
     assert.strictEqual(cfgAfter.site.show_hero_visualizer, undefined);
   });
 
@@ -548,13 +555,14 @@ try {
     assert.strictEqual(onSiteHtml.includes('>Discount<'), false);
   });
 
-  console.log(`\nALL ${passed} INTEGRATION TESTS PASSED.`);
+  console.log(`\n${passed} passed, ${failed} failed.`);
 } finally {
   server.close();
   for (const suffix of ['', '-wal', '-shm']) {
     const f = `${TEST_DB}${suffix}`;
     if (fs.existsSync(f)) fs.unlinkSync(f);
   }
-  if (fs.existsSync(TEST_STORAGE)) fs.rmSync(TEST_STORAGE, { recursive: true, force: true });
+  fs.rmSync(TEST_STORAGE, { recursive: true, force: true });
+  fs.rmSync(process.env.PUBLIC_UPLOADS_DIR!, { recursive: true, force: true });
   process.exit(typeof process.exitCode === 'number' ? process.exitCode : 0);
 }

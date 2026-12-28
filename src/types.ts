@@ -196,7 +196,7 @@ export interface EmailDeliveryLog {
 }
 
 export interface ThemePreset {
-  id: 'forest_emerald' | 'velvet_rose' | 'rose_emerald_reverse' | 'obsidian_classic';
+  id: 'obsidian_signal' | 'forest_emerald' | 'velvet_rose' | 'rose_emerald_reverse' | 'obsidian_classic';
   label: string;
   bg_color: string;
   surface_color: string;
@@ -209,6 +209,18 @@ export interface ThemePreset {
 }
 
 export const THEME_PRESETS: ThemePreset[] = [
+  {
+    id: 'obsidian_signal',
+    label: 'Obsidian & Electric Lime',
+    bg_color: '#080808',
+    surface_color: '#101010',
+    surface_alt_color: '#191919',
+    accent_color: '#C8FF00',
+    secondary_accent_color: '#B31220',
+    text_color: '#F2F2EF',
+    muted_text_color: '#969696',
+    border_color: '#292929',
+  },
   {
     id: 'forest_emerald',
     label: 'Forest Emerald & Rose',
@@ -270,7 +282,7 @@ export interface PublicSiteConfig {
   text_color: string;
   muted_text_color: string;
   border_color: string;
-  font_style: 'editorial' | 'luxury_serif' | 'modern_grotesque';
+  font_style: 'industrial' | 'editorial' | 'luxury_serif' | 'modern_grotesque';
   border_radius_style: 'sharp' | 'soft' | 'rounded';
   motion_style: 'fluid' | 'minimal';
 
@@ -334,6 +346,10 @@ export interface PublicSiteConfig {
   instagram_url: string;
   youtube_url: string;
   telegram_url: string;
+  show_hero_3d: string;
+  show_about_section: string;
+  about_headline: string;
+  about_text: string;
   beatstars_url?: string;
   spotify_url: string;
   soundcloud_url: string;

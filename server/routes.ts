@@ -2,13 +2,8 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import multer from 'multer';
 import { z } from 'zod';
-import {
-  getDb,
-  createDatabaseBackup,
-  logAdminAudit,
-} from './db';
+import { getDb, logAdminAudit } from './db';
 import {
   getAdminAuthStatus,
   hashPassword,
@@ -19,37 +14,35 @@ import {
   signOrderAccessToken,
   verifyOrderAccessToken,
 } from './auth';
+import { PRIVATE_BEATS_DIR, PRIVATE_UPLOADS_DIR, PRIVATE_DELIVERABLES_DIR, PUBLIC_UPLOADS_DIR, resolveConfinedPath } from './storage';
 import {
-  PRIVATE_BEATS_DIR,
-  PRIVATE_UPLOADS_DIR,
-  PRIVATE_DELIVERABLES_DIR,
-  PUBLIC_UPLOADS_DIR,
-  resolveConfinedPath,
-  synthesizeBeatWavBuffer,
-  createTrackoutZipFile,
-  generateDeterministicWaveform,
-} from './storage';
-import {
+  CheckoutError,
   PAYPAL_PUBLIC_CLIENT_ID,
+  cancelPendingOrder,
   isOrdersApiEnabled,
   isDemoModeAllowed,
   createPendingCheckoutOrder,
   createDynamicPayPalOrder,
   captureAndVerifyPayPalOrder,
   finalizeVerifiedPayment,
+  reconcilePayPalOrder,
+  reportHostedPayment,
   verifyAndHandlePayPalWebhook,
   releaseExpiredReservations,
 } from './paypal';
 import { buildReceiptPdfBuffer, buildLicensePdfBuffer } from './pdf';
-import {
-  buildOrderReceiptPreview,
-  getEmailConfig,
-  resendEmailLog,
-  sendOrderConfirmedEmails,
-  sendServiceNotificationEmail,
-} from './email';
-import { SERVICE_ORDER_STATUSES } from '../src/types';
+import { buildOrderReceiptPreview, getEmailConfig, resendEmailLog, sendOrderConfirmedEmails, sendServiceNotificationEmail } from './email';
+import { SERVICE_ORDER_STATUSES, THEME_PRESETS } from '../src/types';
 import { resolveVisitorGeo } from './geo';
+import { adminBeatRoutes, publicBeatRoutes, uploadToIncoming } from './beats';
+import { adminVaultRoutes, publicVaultRoutes } from './vault';
+import { adminInsightRoutes, recordPlay } from './insights';
+import { discountsAvailable, resolveDiscount } from './discounts';
+import { contentMatchesExtension, processUploadedImage } from './media';
+import { getSetupCode, isLoopbackRequest, rateLimit } from './security';
+
+/** Settings the storefront needs. Anything not listed here never leaves the server without admin rights. */
+const PRIVATE_SETTING_KEYS = new Set(['admin_password_hash', 'admin_notification_email', 'email_from', 'email_provider', 'defaults_version']);
 
 const SOCIAL_SETTING_KEYS = new Set([
   'instagram_url',
@@ -99,97 +92,58 @@ function getAllSettingsMap(): Record<string, string> {
   return out;
 }
 
-function formatBeatRow(row: Record<string, unknown>, activeReservation?: { expires_at: string } | null) {
-  return {
-    id: row.id as string,
-    slug: row.slug as string,
-    title: row.title as string,
-    bpm: Number(row.bpm),
-    musical_key: row.musical_key as string,
-    genre: row.genre as string,
-    mood: row.mood as string,
-    tags: safeJsonParse<string[]>(row.tags_json as string, []),
-    description: (row.description as string) || '',
-    duration_sec: Number(row.duration_sec || 150),
-    cover_url: row.cover_url as string,
-    preview_audio_url: `/api/beats/${row.id}/preview`,
-    waveform: safeJsonParse<number[]>(row.waveform_json as string, []),
-    status: row.status as string,
-    is_vault: Boolean(row.is_vault),
-    exclusive_order_id: (row.exclusive_order_id as string) || null,
-    exclusive_sold_at: (row.exclusive_sold_at as string) || null,
-    deleted_at: (row.deleted_at as string) || null,
-    archived_at: (row.archived_at as string) || null,
-    has_mp3: Boolean(row.private_mp3_path),
-    has_wav: Boolean(row.private_wav_path),
-    has_zip: Boolean(row.private_zip_path),
-    is_reserved: Boolean(activeReservation),
-    reservation_expires_at: activeReservation?.expires_at || null,
-    created_at: row.created_at as string,
-    updated_at: row.updated_at as string,
-  };
+const serviceUploadMiddleware = uploadToIncoming(150, (_field, ext) =>
+  ['.wav', '.mp3', '.zip', '.flac', '.aiff', '.aif', '.m4a'].includes(ext) ? null : 'Use a WAV, MP3, ZIP, FLAC, AIFF or M4A file.',
+);
+const adminImageUpload = uploadToIncoming(25, (_field, ext) => (['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ? null : 'Use a JPG, PNG or WebP image.'));
+const deliverableUpload = uploadToIncoming(1024, (_field, ext) => (['.wav', '.mp3', '.zip', '.pdf'].includes(ext) ? null : 'Use a WAV, MP3, ZIP or PDF file.'));
+
+/** What a buyer may see about their own order. Internal notes, snapshots and session data stay out. */
+const ORDER_PUBLIC_FIELDS = [
+  'order_number', 'item_type', 'beat_title', 'beat_slug', 'beat_bpm', 'beat_key', 'beat_cover_url', 'license_name', 'license_slug', 'service_slug', 'service_name',
+  'customer_name', 'customer_email', 'subtotal_usd', 'discount_usd', 'discount_code', 'tax_usd', 'total_usd', 'refunded_usd', 'currency', 'payment_method', 'payment_status',
+  'paypal_capture_id', 'paypal_hosted_button_id', 'customer_reported_tx', 'customer_reported_at', 'created_at', 'paid_at',
+];
+const PROJECT_PUBLIC_FIELDS = [
+  'id', 'service_slug', 'status', 'artist_name', 'song_title', 'preferred_genre', 'artist_inspiration', 'reference_tracks', 'preferred_bpm', 'preferred_key', 'mood',
+  'creative_direction', 'additional_notes', 'completed_license_notes', 'created_at', 'updated_at',
+];
+
+/** Orders that entitle the buyer to files and documents. A partial refund does not take them away. */
+const isFulfilled = (order: Record<string, unknown>) => order.payment_status === 'paid' || order.payment_status === 'partially_refunded';
+
+function sendError(res: express.Response, err: unknown, fallback: string): void {
+  if (err instanceof CheckoutError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  console.error(`[api] ${fallback} ${(err as Error).message}`);
+  res.status(500).json({ error: fallback });
 }
-
-// Secure Multer setup for customer service uploads & admin beat uploads
-const serviceUploadMiddleware = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => {
-      fs.mkdirSync(PRIVATE_UPLOADS_DIR, { recursive: true });
-      cb(null, PRIVATE_UPLOADS_DIR);
-    },
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, '');
-      cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`);
-    },
-  }),
-  limits: { fileSize: 150 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const allowedExt = new Set(['.wav', '.mp3', '.zip', '.flac', '.aiff', '.aif', '.m4a']);
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (!allowedExt.has(ext)) {
-      cb(new Error('Unsupported file type. Allowed: WAV, MP3, ZIP, FLAC, AIFF, M4A.'));
-      return;
-    }
-    cb(null, true);
-  },
-});
-
-const adminAssetUploadMiddleware = multer({
-  storage: multer.diskStorage({
-    destination: (_req, file, cb) => {
-      const isPublic = file.fieldname === 'coverFile' || file.fieldname === 'siteImage';
-      const target = isPublic ? PUBLIC_UPLOADS_DIR : PRIVATE_BEATS_DIR;
-      fs.mkdirSync(target, { recursive: true });
-      cb(null, target);
-    },
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, '');
-      cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`);
-    },
-  }),
-  limits: { fileSize: 250 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (file.fieldname === 'coverFile' || file.fieldname === 'siteImage') {
-      if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) {
-        cb(new Error('Image must be JPG, PNG, or WEBP.'));
-        return;
-      }
-    } else if (file.fieldname === 'deliverableFile') {
-      if (!['.wav', '.mp3', '.zip', '.pdf'].includes(ext)) {
-        cb(new Error('Deliverable must be WAV, MP3, ZIP, or PDF.'));
-        return;
-      }
-    } else if (!['.wav', '.mp3', '.zip', '.flac'].includes(ext)) {
-      cb(new Error('Audio/stem file must be WAV, MP3, ZIP, or FLAC.'));
-      return;
-    }
-    cb(null, true);
-  },
-});
 
 export function createApiRouter(): express.Router {
   const router = express.Router();
+  const minutes = (n: number) => n * 60 * 1000;
+  const loginLimit = rateLimit({ name: 'login', windowMs: minutes(15), max: 10 });
+  const checkoutLimit = rateLimit({ name: 'checkout', windowMs: minutes(10), max: 40 });
+  const lookupLimit = rateLimit({ name: 'lookup', windowMs: minutes(10), max: 40 });
+  const beaconLimit = rateLimit({ name: 'beacon', windowMs: minutes(5), max: 120 });
+
+  router.get('/health', (_req, res) => {
+    try {
+      getDb().prepare('SELECT 1').get();
+      fs.accessSync(PRIVATE_BEATS_DIR, fs.constants.W_OK);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ status: 'ok', uptime_seconds: Math.round(process.uptime()) });
+    } catch {
+      res.status(503).json({ status: 'error' });
+    }
+  });
+
+  router.use(publicBeatRoutes());
+  router.use('/vault', publicVaultRoutes());
+  router.use('/admin/beats', adminBeatRoutes());
+  router.use('/admin/vaults', adminVaultRoutes());
 
   // =========================================================================
   // 1. PUBLIC CONFIG & CATALOG
@@ -197,7 +151,7 @@ export function createApiRouter(): express.Router {
   router.get('/config', (_req, res) => {
     const db = getDb();
     releaseExpiredReservations();
-    const settings = getAllSettingsMap();
+    const settings = Object.fromEntries(Object.entries(getAllSettingsMap()).filter(([k]) => !PRIVATE_SETTING_KEYS.has(k)));
     const licenses = db.prepare(`SELECT * FROM licenses ORDER BY price_usd ASC`).all() as Array<
       Record<string, unknown>
     >;
@@ -210,18 +164,19 @@ export function createApiRouter(): express.Router {
         ...settings,
         brand_name: settings.brand_name || 'prod.dil0',
         tagline: settings.tagline || 'Independent Music Production & Licensing',
-        hero_headline: settings.hero_headline || 'Human Soundscapes Built for Timeless Records.',
+        hero_headline: settings.hero_headline || 'Heavy beats. Clear licenses.',
         hero_subheadline: settings.hero_subheadline || '',
-        hero_image_url: settings.hero_image_url || '/src/assets/images/studio_hero_producer_1797542037099.jpg',
+        hero_image_url: settings.hero_image_url || '',
         support_email: getEmailConfig().supportEmail,
         paypal_client_id: PAYPAL_PUBLIC_CLIENT_ID,
         paypal_mode: process.env.PAYPAL_MODE || 'live',
         paypal_orders_api_enabled: isOrdersApiEnabled(),
+        discounts_enabled: discountsAvailable(),
       },
-      licenses: licenses.map((l) => ({
+      licenses: licenses.map(({ included_files_json: _files, terms_json: _terms, ...l }) => ({
         ...l,
-        included_files: safeJsonParse<string[]>(l.included_files_json as string, []),
-        terms: safeJsonParse<Record<string, string>>(l.terms_json as string, {}),
+        included_files: safeJsonParse<string[]>(_files as string, []),
+        terms: safeJsonParse<Record<string, string>>(_terms as string, {}),
       })),
       services,
     });
@@ -239,7 +194,7 @@ export function createApiRouter(): express.Router {
     deviceType: z.enum(['mobile', 'tablet', 'desktop']).optional(),
   });
 
-  router.post('/analytics/visit', async (req, res) => {
+  router.post('/analytics/visit', beaconLimit, async (req, res) => {
     const parsed = visitSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid visit payload.' });
@@ -247,8 +202,9 @@ export function createApiRouter(): express.Router {
     }
 
     const rawPath = parsed.data.pagePath || '/';
-    const safePath = rawPath.startsWith('/') ? rawPath.split('?')[0].slice(0, 120) : '/';
-    if (safePath.startsWith('/studio-admin') || safePath.startsWith('/admin')) {
+    // Order numbers are dropped, and private vault links are never written to the visitor log.
+    const safePath = rawPath.startsWith('/') ? rawPath.split('?')[0].slice(0, 120).replace(/^\/orders\/.*/, '/orders') : '/';
+    if (/^\/(studio-admin|admin|vault)(\/|$)/.test(safePath)) {
       res.json({ recorded: false });
       return;
     }
@@ -340,121 +296,14 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.get('/beats', (req, res) => {
-    const db = getDb();
-    releaseExpiredReservations();
-    const q = String(req.query.q || '').trim().toLowerCase();
-    const genre = String(req.query.genre || '').trim().toLowerCase();
-    const vault = req.query.vault;
-
-    let rows = db
-      .prepare(`SELECT * FROM beats WHERE status = 'published' ORDER BY created_at DESC`)
-      .all() as Array<Record<string, unknown>>;
-
-    if (vault === 'true') rows = rows.filter((r) => Boolean(r.is_vault));
-    if (vault === 'false') rows = rows.filter((r) => !r.is_vault);
-    if (genre && genre !== 'all') {
-      rows = rows.filter((r) => String(r.genre || '').toLowerCase() === genre);
-    }
-    if (q) {
-      rows = rows.filter((r) => {
-        const hay = `${r.title} ${r.genre} ${r.mood} ${r.musical_key} ${r.tags_json}`.toLowerCase();
-        return hay.includes(q);
-      });
-    }
-
-    const nowIso = new Date().toISOString();
-    const activeReservations = db
-      .prepare(`SELECT beat_id, expires_at FROM exclusive_reservations WHERE status = 'active' AND expires_at > ?`)
-      .all(nowIso) as Array<{ beat_id: string; expires_at: string }>;
-    const resMap = new Map(activeReservations.map((r) => [r.beat_id, r]));
-
-    res.json({
-      beats: rows.map((r) => formatBeatRow(r, resMap.get(r.id as string) || null)),
-    });
-  });
-
-  router.get('/beats/:slugOrId', (req, res) => {
-    const db = getDb();
-    releaseExpiredReservations();
-    const row = db
-      .prepare(`SELECT * FROM beats WHERE id = ? OR slug = ?`)
-      .get(req.params.slugOrId, req.params.slugOrId) as Record<string, unknown> | undefined;
-
-    if (!row || row.status !== 'published') {
-      res.status(404).json({
-        error:
-          row?.status === 'sold_exclusively'
-            ? 'This instrumental has been sold exclusively and is no longer available.'
-            : 'Instrumental not found or unavailable.',
-      });
+  router.post('/analytics/play', beaconLimit, (req, res) => {
+    const beatId = String(req.body?.beatId || '');
+    const sessionId = String(req.body?.sessionId || '');
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(sessionId) || beatId.length > 80) {
+      res.status(400).json({ error: 'Invalid play event.' });
       return;
     }
-    const activeRes = db
-      .prepare(
-        `SELECT expires_at FROM exclusive_reservations WHERE beat_id = ? AND status = 'active' AND expires_at > ?`,
-      )
-      .get(row.id, new Date().toISOString()) as { expires_at: string } | undefined;
-    res.json({ beat: formatBeatRow(row, activeRes || null) });
-  });
-
-  // Preview streaming with HTTP Range support for iOS Safari
-  router.get('/beats/:id/preview', (req, res) => {
-    const db = getDb();
-    const beat = db
-      .prepare(`SELECT preview_audio_path, status FROM beats WHERE id = ?`)
-      .get(req.params.id) as { preview_audio_path: string; status: string } | undefined;
-
-    if (!beat || !beat.preview_audio_path || beat.status === 'deleted') {
-      res.status(404).json({ error: 'Audio preview unavailable.' });
-      return;
-    }
-
-    let filePath: string;
-    try {
-      filePath = resolveConfinedPath(PRIVATE_BEATS_DIR, beat.preview_audio_path);
-    } catch {
-      res.status(403).json({ error: 'Invalid file path.' });
-      return;
-    }
-
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({ error: 'Preview file missing.' });
-      return;
-    }
-
-    const stat = fs.statSync(filePath);
-    const total = stat.size;
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = ext === '.mp3' ? 'audio/mpeg' : 'audio/wav';
-    const range = req.headers.range;
-
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
-      if (isNaN(start) || isNaN(end) || start >= total || end >= total) {
-        res.status(416).set('Content-Range', `bytes */${total}`).end();
-        return;
-      }
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${total}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': end - start + 1,
-        'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=300',
-      });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
-      return;
-    }
-
-    res.writeHead(200, {
-      'Content-Length': total,
-      'Accept-Ranges': 'bytes',
-      'Content-Type': contentType,
-      'Cache-Control': 'public, max-age=300',
-    });
-    fs.createReadStream(filePath).pipe(res);
+    res.json({ recorded: recordPlay(beatId, sessionId) });
   });
 
   // =========================================================================
@@ -465,10 +314,11 @@ export function createApiRouter(): express.Router {
     beatId: z.string().optional(),
     licenseSlug: z.enum(['basic_lease', 'exclusive_lease']).optional(),
     serviceSlug: z.enum(['mix_master', 'custom_beat']).optional(),
-    customerName: z.string().min(2).max(120),
+    customerName: z.string().trim().min(2).max(120),
     customerEmail: z.string().email().max(180),
     sessionToken: z.string().min(8).max(128),
     acceptedTerms: z.boolean(),
+    discountCode: z.string().max(40).optional(),
     serviceDetails: z
       .object({
         artistName: z.string().max(120).optional(),
@@ -485,10 +335,12 @@ export function createApiRouter(): express.Router {
       .optional(),
   });
 
-  router.post('/checkout/orders', (req, res) => {
+  router.post('/checkout/orders', checkoutLimit, (req, res) => {
     const parsed = checkoutSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid checkout details.', details: parsed.error.flatten() });
+      const field = String(parsed.error.issues[0]?.path[0] || '');
+      const hints: Record<string, string> = { customerName: 'Enter your name.', customerEmail: 'Enter a valid email address.' };
+      res.status(400).json({ error: hints[field] || 'Some checkout details are missing.', field });
       return;
     }
     try {
@@ -496,53 +348,96 @@ export function createApiRouter(): express.Router {
       const accessToken = signOrderAccessToken(created.orderNumber, parsed.data.customerEmail);
       res.status(201).json({ ...created, accessToken });
     } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode || 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Checkout initialization failed.' });
+      sendError(res, err, 'The checkout could not be started. Nothing was charged.');
     }
   });
 
-  router.post('/paypal/create-order', async (req, res) => {
-    const orderNumber = String(req.body?.orderNumber || '').trim();
-    if (!orderNumber) {
-      res.status(400).json({ error: 'orderNumber is required.' });
+  router.post('/checkout/discount', lookupLimit, (req, res) => {
+    const target = String(req.body?.target || '') as 'basic_lease';
+    const db = getDb();
+    const item = (db.prepare(`SELECT price_usd FROM licenses WHERE slug = ?`).get(target) || db.prepare(`SELECT price_usd FROM service_configs WHERE slug = ?`).get(target)) as
+      | { price_usd: number }
+      | undefined;
+    if (!item) {
+      res.status(400).json({ error: 'Unknown item.' });
       return;
     }
+    try {
+      const discount = resolveDiscount(db, String(req.body?.code || ''), target, item.price_usd);
+      if (!discount) throw new CheckoutError('Enter a discount code.');
+      res.json(discount);
+    } catch (err) {
+      sendError(res, err, 'The code could not be checked.');
+    }
+  });
+
+  /** Payment actions need the token issued with the order. An order number alone is guessable. */
+  const requireOrderToken: express.RequestHandler = (req, res, next) => {
+    const orderNumber = String(req.params.orderNumber || req.body?.orderNumber || '').trim();
+    const token = String(req.headers['x-order-token'] || req.body?.accessToken || '');
+    if (!orderNumber || !verifyOrderAccessToken(token, orderNumber)) {
+      res.status(403).json({ error: 'This checkout session has expired. Start again from the beat page.', code: 'order_token' });
+      return;
+    }
+    next();
+  };
+
+  router.post('/paypal/create-order', checkoutLimit, requireOrderToken, async (req, res) => {
     if (!isOrdersApiEnabled()) {
-      res.status(400).json({
-        error: 'PayPal Orders API secret is not configured on the server; use the Hosted Button checkout flow.',
-      });
+      res.status(400).json({ error: 'Direct PayPal checkout is not configured.', code: 'paypal_not_configured' });
       return;
     }
     try {
-      const result = await createDynamicPayPalOrder(orderNumber);
-      res.json(result);
+      res.json(await createDynamicPayPalOrder(String(req.body.orderNumber).trim()));
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'PayPal order creation failed.' });
+      sendError(res, err, 'PayPal could not start this payment. Nothing was charged.');
     }
   });
 
-  router.post('/paypal/capture-order', async (req, res) => {
-    const orderNumber = String(req.body?.orderNumber || '').trim();
+  router.post('/paypal/capture-order', checkoutLimit, requireOrderToken, async (req, res) => {
     const paypalOrderId = String(req.body?.paypalOrderId || '').trim();
-    if (!orderNumber || !paypalOrderId) {
-      res.status(400).json({ error: 'orderNumber and paypalOrderId are required.' });
+    try {
+      const outcome = await captureAndVerifyPayPalOrder(String(req.body.orderNumber).trim(), paypalOrderId);
+      res.json({ verified: outcome.status === 'paid', ...outcome });
+    } catch (err) {
+      sendError(res, err, 'We could not confirm the payment yet. Check your order before paying again.');
+    }
+  });
+
+  router.post('/orders/:orderNumber/refresh', lookupLimit, requireOrderToken, async (req, res) => {
+    try {
+      const outcome = await reconcilePayPalOrder(req.params.orderNumber);
+      res.json({ status: outcome.status });
+    } catch (err) {
+      sendError(res, err, 'The payment status could not be checked right now.');
+    }
+  });
+
+  router.post('/orders/:orderNumber/cancel', requireOrderToken, (req, res) => {
+    res.json({ cancelled: cancelPendingOrder(req.params.orderNumber) });
+  });
+
+  router.post('/orders/:orderNumber/payment-notice', lookupLimit, requireOrderToken, async (req, res) => {
+    const transactionId = String(req.body?.transactionId || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{10,40}$/.test(transactionId)) {
+      res.status(400).json({ error: 'Enter the transaction ID from your PayPal receipt. It has 17 letters and numbers.' });
       return;
     }
     try {
-      const result = await captureAndVerifyPayPalOrder(orderNumber, paypalOrderId);
-      res.json({ verified: true, ...result });
+      await reportHostedPayment(req.params.orderNumber, transactionId);
+      res.json({ received: true });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Payment capture verification failed.' });
+      sendError(res, err, 'The transaction ID could not be saved.');
     }
   });
 
   router.post('/webhooks/paypal', async (req, res) => {
     try {
-      const result = await verifyAndHandlePayPalWebhook(req.headers, req.body);
+      const result = await verifyAndHandlePayPalWebhook(req.headers, req.body, (req as express.Request & { rawBody?: string }).rawBody);
       res.status(200).json(result);
     } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode || 400;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Webhook processing failed.' });
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({ error: status < 500 ? (err as Error).message : 'Webhook processing failed.' });
     }
   });
 
@@ -586,7 +481,7 @@ export function createApiRouter(): express.Router {
       });
       await sendOrderConfirmedEmails(result.orderId);
       const accessToken = signOrderAccessToken(order.order_number, order.customer_email);
-      res.json({ simulated: true, status: 'paid', orderNumber, accessToken, ...result });
+      res.json({ simulated: true, orderNumber, accessToken, ...result });
     } catch (err) {
       res.status(409).json({ error: err instanceof Error ? err.message : 'Simulation failed.' });
     }
@@ -627,35 +522,32 @@ export function createApiRouter(): express.Router {
     return { authorized: false };
   }
 
-  router.post('/orders/lookup', (req, res) => {
+  router.post('/orders/lookup', lookupLimit, (req, res) => {
     const orderNumber = String(req.body?.orderNumber || '').trim().toUpperCase();
     const email = String(req.body?.email || '').trim().toLowerCase();
     const token = String(req.body?.token || '').trim();
     if (!orderNumber) {
-      res.status(400).json({ error: 'Order number is required.' });
+      res.status(400).json({ error: 'Enter your order number.' });
       return;
     }
     const db = getDb();
     const order = db
       .prepare(
-        `SELECT o.*, b.title as beat_title, b.bpm as beat_bpm, b.musical_key as beat_key, b.cover_url as beat_cover_url,
-                l.name as license_name, l.slug as license_slug, l.included_files_json as license_included_files_json
+        `SELECT o.*, b.title as beat_title, b.slug as beat_slug, b.bpm as beat_bpm, b.musical_key as beat_key, b.cover_url as beat_cover_url,
+                l.name as license_name, l.slug as license_slug, l.included_files_json as license_included_files_json, s.name AS service_name
          FROM orders o
          LEFT JOIN beats b ON b.id = o.beat_id
          LEFT JOIN licenses l ON l.id = o.license_id
+         LEFT JOIN service_configs s ON s.slug = o.service_slug
          WHERE o.order_number = ?`,
       )
       .get(orderNumber) as Record<string, unknown> | undefined;
 
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-
-    const tokenValid = token ? verifyOrderAccessToken(token, orderNumber) : false;
-    const emailValid = email && email === String(order.customer_email).toLowerCase();
-    if (!tokenValid && !emailValid) {
-      res.status(403).json({ error: 'Order email or verification token did not match.' });
+    const tokenValid = Boolean(order && token && verifyOrderAccessToken(token, orderNumber));
+    const emailValid = Boolean(order && email && email === String(order.customer_email).toLowerCase());
+    if (!order || (!tokenValid && !emailValid)) {
+      // The same answer for a wrong number and a wrong email, so order numbers cannot be probed.
+      res.status(404).json({ error: 'No order matches that number and email. Check both in your confirmation email.' });
       return;
     }
 
@@ -663,9 +555,11 @@ export function createApiRouter(): express.Router {
     const receipt = db.prepare(`SELECT * FROM receipts WHERE order_id = ?`).get(order.id) as
       | { receipt_number: string; issued_at: string }
       | undefined;
-    const entitlement = db
-      .prepare(`SELECT * FROM download_entitlements WHERE order_id = ? AND revoked = 0 ORDER BY created_at DESC LIMIT 1`)
-      .get(order.id) as Record<string, unknown> | undefined;
+    const entitlement = isFulfilled(order)
+      ? (db
+          .prepare(`SELECT * FROM download_entitlements WHERE order_id = ? AND revoked = 0 ORDER BY created_at DESC LIMIT 1`)
+          .get(order.id) as Record<string, unknown> | undefined)
+      : undefined;
     const serviceProject = db
       .prepare(`SELECT * FROM service_projects WHERE order_id = ?`)
       .get(order.id) as Record<string, unknown> | undefined;
@@ -676,13 +570,13 @@ export function createApiRouter(): express.Router {
       : [];
     const emailLog = db
       .prepare(
-        `SELECT status, recipient_email, sent_at, provider, subject
+        `SELECT status, recipient_email, sent_at
          FROM email_delivery_logs
          WHERE order_id = ? AND event_type = 'order_confirmed_customer'
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(order.id) as
-      | { status: string; recipient_email: string; sent_at: string | null; provider: string; subject: string }
+      | { status: string; recipient_email: string; sent_at: string | null }
       | undefined;
     const allSettings = getAllSettingsMap();
     const parsedIncluded = safeJsonParse<string[]>(String(order.license_included_files_json || '[]'), []);
@@ -690,8 +584,9 @@ export function createApiRouter(): express.Router {
     res.json({
       accessToken,
       order: {
-        ...order,
+        ...Object.fromEntries(ORDER_PUBLIC_FIELDS.map((k) => [k, order[k] ?? null])),
         is_demo: Boolean(order.is_demo),
+        needs_review: order.payment_status === 'review',
         file_formats:
           parsedIncluded.length > 0 ? parsedIncluded.join(' · ') : 'Untagged MP3 · WAV · Trackout Stems (ZIP)',
       },
@@ -713,19 +608,24 @@ export function createApiRouter(): express.Router {
             zip_url: `/api/downloads/${entitlement.token}/zip`,
           }
         : null,
-      serviceProject: serviceProject || null,
+      serviceProject: serviceProject
+        ? {
+            ...Object.fromEntries(PROJECT_PUBLIC_FIELDS.map((k) => [k, serviceProject[k] ?? null])),
+            has_deliverable: Boolean(serviceProject.completed_deliverable_path) && isFulfilled(order),
+          }
+        : null,
       uploads,
       supportEmail: getEmailConfig().supportEmail,
     });
   });
 
-  router.post('/orders/:orderNumber/regenerate-download', (req, res) => {
+  router.post('/orders/:orderNumber/regenerate-download', lookupLimit, (req, res) => {
     const auth = authorizeOrderRequest(req, req.params.orderNumber);
     if (!auth.authorized || !auth.order) {
       res.status(403).json({ error: 'Order verification failed.' });
       return;
     }
-    if (auth.order.payment_status !== 'paid' || auth.order.item_type !== 'beat_license') {
+    if (!isFulfilled(auth.order) || auth.order.item_type !== 'beat_license') {
       res.status(400).json({ error: 'Download links are only available for paid beat license orders.' });
       return;
     }
@@ -774,7 +674,7 @@ export function createApiRouter(): express.Router {
       )
       .get(req.params.token) as Record<string, unknown> | undefined;
 
-    if (!row || row.revoked || row.payment_status !== 'paid') {
+    if (!row || row.revoked || !isFulfilled(row)) {
       res.status(403).json({ error: 'Download entitlement is invalid or revoked.' });
       return;
     }
@@ -823,7 +723,7 @@ export function createApiRouter(): express.Router {
       return;
     }
     const order = auth.order;
-    if (order.payment_status !== 'paid') {
+    if (!isFulfilled(order)) {
       res.status(400).json({ error: 'Receipts are only issued after verified payment completion.' });
       return;
     }
@@ -867,7 +767,7 @@ export function createApiRouter(): express.Router {
       currency: String(order.currency || 'USD'),
       paymentMethod: String(order.payment_method),
       paymentStatus: 'Confirmed',
-      transactionReference: String(order.paypal_capture_id || order.paypal_order_id || 'DEMO-SIMULATION'),
+      transactionReference: String(order.paypal_capture_id || order.paypal_order_id || 'Not available'),
       supportEmail: getEmailConfig().supportEmail,
       itemCategory: order.item_type === 'beat_license' ? 'beat_license' : 'service',
       serviceStatus: svc?.status,
@@ -885,7 +785,7 @@ export function createApiRouter(): express.Router {
       return;
     }
     const order = auth.order;
-    if (order.payment_status !== 'paid') {
+    if (!isFulfilled(order)) {
       res.status(400).json({ error: 'Receipts are only issued after verified payment completion.' });
       return;
     }
@@ -917,7 +817,7 @@ export function createApiRouter(): express.Router {
       return;
     }
     const order = auth.order;
-    if (order.payment_status !== 'paid' || order.item_type !== 'beat_license') {
+    if (!isFulfilled(order) || order.item_type !== 'beat_license') {
       res.status(400).json({ error: 'License agreement PDF is available for paid beat license orders.' });
       return;
     }
@@ -957,6 +857,7 @@ export function createApiRouter(): express.Router {
   // Customer service stem / reference uploads
   router.post(
     '/orders/:orderNumber/service-files',
+    rateLimit({ name: 'service-files', windowMs: minutes(60), max: 40 }),
     serviceUploadMiddleware.single('file'),
     async (req, res) => {
       const auth = authorizeOrderRequest(req, req.params.orderNumber);
@@ -980,10 +881,26 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      const fileCount = (
+        db.prepare(`SELECT COUNT(*) AS n FROM customer_uploads WHERE service_project_id = ? AND uploaded_by = 'customer'`).get(svc.id) as { n: number }
+      ).n;
+      if (fileCount >= 40 || !contentMatchesExtension(req.file.path, req.file.originalname)) {
+        fs.rmSync(req.file.path, { force: true });
+        res.status(400).json({
+          error:
+            fileCount >= 40
+              ? 'This order already has 40 files. Combine the rest in one ZIP.'
+              : 'That file does not match its extension. Export it again and retry.',
+        });
+        return;
+      }
+      const storedPath = path.join(PRIVATE_UPLOADS_DIR, path.basename(req.file.path));
+      fs.renameSync(req.file.path, storedPath);
+
       const fileRole = ['vocal_stems', 'instrumental', 'reference'].includes(String(req.body?.fileRole))
         ? String(req.body.fileRole)
         : 'vocal_stems';
-      const relPath = path.relative(PRIVATE_UPLOADS_DIR, req.file.path);
+      const relPath = path.basename(storedPath);
       const nowIso = new Date().toISOString();
 
       const uploadId = crypto.randomUUID();
@@ -995,7 +912,7 @@ export function createApiRouter(): express.Router {
         svc.id,
         order.id,
         fileRole,
-        req.file.originalname,
+        req.file.originalname.slice(0, 200),
         relPath,
         req.file.mimetype,
         req.file.size,
@@ -1048,6 +965,10 @@ export function createApiRouter(): express.Router {
     const svc = db
       .prepare(`SELECT completed_deliverable_path FROM service_projects WHERE order_id = ?`)
       .get(auth.order.id) as { completed_deliverable_path: string | null } | undefined;
+    if (!isFulfilled(auth.order)) {
+      res.status(403).json({ error: 'Files are available for paid orders only.' });
+      return;
+    }
     if (!svc?.completed_deliverable_path) {
       res.status(404).json({ error: 'Completed deliverable has not been uploaded yet.' });
       return;
@@ -1064,18 +985,23 @@ export function createApiRouter(): express.Router {
   // 4. ADMIN AUTHENTICATION
   // =========================================================================
   router.get('/admin/auth-status', (_req, res) => {
-    res.json(getAdminAuthStatus());
+    const status = getAdminAuthStatus();
+    res.json({ needsInitialSetup: status.needsInitialSetup, needsSetupCode: status.needsInitialSetup && !isLoopbackRequest(_req) });
   });
 
-  router.post('/admin/bootstrap', (req, res) => {
+  router.post('/admin/bootstrap', loginLimit, (req, res) => {
     const status = getAdminAuthStatus();
     if (!status.needsInitialSetup) {
       res.status(403).json({ error: 'Administrator password is already configured.' });
       return;
     }
+    if (!isLoopbackRequest(req) && String(req.body?.setupCode || '').trim() !== getSetupCode()) {
+      res.status(403).json({ error: 'Enter the setup code shown in the server log.' });
+      return;
+    }
     const password = String(req.body?.password || '');
-    if (password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    if (password.length < 10) {
+      res.status(400).json({ error: 'Use at least 10 characters.' });
       return;
     }
     const db = getDb();
@@ -1088,10 +1014,10 @@ export function createApiRouter(): express.Router {
     res.json({ token });
   });
 
-  router.post('/admin/login', (req, res) => {
+  router.post('/admin/login', loginLimit, (req, res) => {
     const password = String(req.body?.password || '');
     if (!verifyAdminCredentials(password)) {
-      res.status(401).json({ error: 'Invalid administrator credentials.' });
+      res.status(401).json({ error: 'That password is not correct.' });
       return;
     }
     const db = getDb();
@@ -1193,346 +1119,6 @@ export function createApiRouter(): express.Router {
       },
       recentOrders,
     });
-  });
-
-  router.get('/admin/beats', requireAdmin, (_req, res) => {
-    const db = getDb();
-    const rows = db.prepare(`SELECT * FROM beats ORDER BY created_at DESC`).all() as Array<Record<string, unknown>>;
-    res.json({ beats: rows.map((r) => formatBeatRow(r)) });
-  });
-
-  router.post(
-    '/admin/beats',
-    requireAdmin,
-    adminAssetUploadMiddleware.fields([
-      { name: 'coverFile', maxCount: 1 },
-      { name: 'previewFile', maxCount: 1 },
-      { name: 'mp3File', maxCount: 1 },
-      { name: 'wavFile', maxCount: 1 },
-      { name: 'zipFile', maxCount: 1 },
-    ]),
-    async (req, res) => {
-      const db = getDb();
-      const title = String(req.body?.title || '').trim();
-      const bpm = Number(req.body?.bpm || 140);
-      const musicalKey = String(req.body?.musical_key || 'C Minor').trim();
-      const genre = String(req.body?.genre || 'Industrial Trap').trim();
-      const mood = String(req.body?.mood || 'Dark · Futuristic').trim();
-      const description = String(req.body?.description || '').trim();
-      const isVault = req.body?.is_vault === 'true' || req.body?.is_vault === true ? 1 : 0;
-      const status = ['draft', 'published'].includes(String(req.body?.status)) ? String(req.body.status) : 'published';
-      const tags = String(req.body?.tags || '')
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
-
-      if (!title) {
-        res.status(400).json({ error: 'Beat title is required.' });
-        return;
-      }
-
-      const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
-      const id = `beat_${crypto.randomBytes(6).toString('hex')}`;
-      const baseSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || id;
-      const slug = `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`;
-
-      let coverUrl = String(req.body?.cover_url || '/src/assets/images/cover_emerald_nocturne_1797542038552.jpg');
-      if (files.coverFile?.[0]) {
-        coverUrl = `/uploads/${path.basename(files.coverFile[0].path)}`;
-      }
-
-      let previewRel = files.previewFile?.[0] ? path.relative(PRIVATE_BEATS_DIR, files.previewFile[0].path) : '';
-      let mp3Rel = files.mp3File?.[0] ? path.relative(PRIVATE_BEATS_DIR, files.mp3File[0].path) : '';
-      let wavRel = files.wavFile?.[0] ? path.relative(PRIVATE_BEATS_DIR, files.wavFile[0].path) : '';
-      let zipRel = files.zipFile?.[0] ? path.relative(PRIVATE_BEATS_DIR, files.zipFile[0].path) : '';
-
-      // If producer uploaded a beat metadata entry without audio files in local mode, synthesize valid playable demo audio
-      if (!previewRel) {
-        const dir = path.join(PRIVATE_BEATS_DIR, slug);
-        fs.mkdirSync(dir, { recursive: true });
-        previewRel = path.join(slug, 'preview_tagged.wav');
-        fs.writeFileSync(
-          path.join(PRIVATE_BEATS_DIR, previewRel),
-          synthesizeBeatWavBuffer({ bpm, rootMidi: 42, durationSeconds: 14, isPreview: true, seed: Date.now() % 97 }),
-        );
-      }
-      if (!wavRel) {
-        const dir = path.join(PRIVATE_BEATS_DIR, slug);
-        fs.mkdirSync(dir, { recursive: true });
-        wavRel = path.join(slug, `${slug}_untagged.wav`);
-        fs.writeFileSync(
-          path.join(PRIVATE_BEATS_DIR, wavRel),
-          synthesizeBeatWavBuffer({ bpm, rootMidi: 42, durationSeconds: 14, isPreview: false, seed: Date.now() % 97 }),
-        );
-      }
-      if (!mp3Rel) {
-        mp3Rel = wavRel;
-      }
-      if (!zipRel) {
-        zipRel = path.join(slug, `${slug}_trackouts.zip`);
-        await createTrackoutZipFile(path.join(PRIVATE_BEATS_DIR, zipRel), title, bpm, musicalKey, 42, 7);
-      }
-
-      const now = new Date().toISOString();
-      db.prepare(
-        `INSERT INTO beats (id, slug, title, bpm, musical_key, genre, mood, tags_json, description, duration_sec, cover_url, preview_audio_path, private_mp3_path, private_wav_path, private_zip_path, waveform_json, status, is_vault, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 155, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        id,
-        slug,
-        title,
-        bpm,
-        musicalKey,
-        genre,
-        mood,
-        JSON.stringify(tags),
-        description,
-        coverUrl,
-        previewRel,
-        mp3Rel,
-        wavRel,
-        zipRel,
-        JSON.stringify(generateDeterministicWaveform(slug)),
-        status,
-        isVault,
-        now,
-        now,
-      );
-
-      logAdminAudit(db, 'BEAT_CREATED', 'beat', id, { title, status }, req.ip || '');
-      const created = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(id) as Record<string, unknown>;
-      res.status(201).json({ beat: formatBeatRow(created) });
-    },
-  );
-
-  router.patch(
-    '/admin/beats/:id',
-    requireAdmin,
-    adminAssetUploadMiddleware.fields([
-      { name: 'coverFile', maxCount: 1 },
-      { name: 'previewFile', maxCount: 1 },
-      { name: 'mp3File', maxCount: 1 },
-      { name: 'wavFile', maxCount: 1 },
-      { name: 'zipFile', maxCount: 1 },
-    ]),
-    (req, res) => {
-      const db = getDb();
-      const existing = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(req.params.id) as
-        | Record<string, unknown>
-        | undefined;
-      if (!existing) {
-        res.status(404).json({ error: 'Beat not found.' });
-        return;
-      }
-
-      const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
-      const title = req.body?.title ? String(req.body.title).trim() : (existing.title as string);
-      const bpm = req.body?.bpm ? Number(req.body.bpm) : Number(existing.bpm);
-      const musicalKey = req.body?.musical_key ? String(req.body.musical_key).trim() : (existing.musical_key as string);
-      const genre = req.body?.genre ? String(req.body.genre).trim() : (existing.genre as string);
-      const mood = req.body?.mood ? String(req.body.mood).trim() : (existing.mood as string);
-      const description =
-        req.body?.description !== undefined ? String(req.body.description) : (existing.description as string);
-      const isVault =
-        req.body?.is_vault !== undefined
-          ? req.body.is_vault === 'true' || req.body.is_vault === true
-            ? 1
-            : 0
-          : Number(existing.is_vault);
-      const tagsJson =
-        req.body?.tags !== undefined
-          ? JSON.stringify(
-              String(req.body.tags)
-                .split(',')
-                .map((t) => t.trim())
-                .filter(Boolean),
-            )
-          : (existing.tags_json as string);
-
-      const coverUrl = files.coverFile?.[0]
-        ? `/uploads/${path.basename(files.coverFile[0].path)}`
-        : req.body?.cover_url
-          ? String(req.body.cover_url)
-          : (existing.cover_url as string);
-      const previewPath = files.previewFile?.[0]
-        ? path.relative(PRIVATE_BEATS_DIR, files.previewFile[0].path)
-        : (existing.preview_audio_path as string);
-      const mp3Path = files.mp3File?.[0]
-        ? path.relative(PRIVATE_BEATS_DIR, files.mp3File[0].path)
-        : (existing.private_mp3_path as string);
-      const wavPath = files.wavFile?.[0]
-        ? path.relative(PRIVATE_BEATS_DIR, files.wavFile[0].path)
-        : (existing.private_wav_path as string);
-      const zipPath = files.zipFile?.[0]
-        ? path.relative(PRIVATE_BEATS_DIR, files.zipFile[0].path)
-        : (existing.private_zip_path as string);
-
-      const now = new Date().toISOString();
-      db.prepare(
-        `UPDATE beats SET title = ?, bpm = ?, musical_key = ?, genre = ?, mood = ?, description = ?, tags_json = ?, is_vault = ?, cover_url = ?, preview_audio_path = ?, private_mp3_path = ?, private_wav_path = ?, private_zip_path = ?, updated_at = ? WHERE id = ?`,
-      ).run(
-        title,
-        bpm,
-        musicalKey,
-        genre,
-        mood,
-        description,
-        tagsJson,
-        isVault,
-        coverUrl,
-        previewPath,
-        mp3Path,
-        wavPath,
-        zipPath,
-        now,
-        existing.id,
-      );
-
-      logAdminAudit(db, 'BEAT_UPDATED', 'beat', String(existing.id), { title }, req.ip || '');
-      const updated = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(existing.id) as Record<string, unknown>;
-      res.json({ beat: formatBeatRow(updated) });
-    },
-  );
-
-  router.post('/admin/beats/:id/duplicate', requireAdmin, (req, res) => {
-    const db = getDb();
-    const src = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(req.params.id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!src) {
-      res.status(404).json({ error: 'Beat not found.' });
-      return;
-    }
-    const newId = `beat_${crypto.randomBytes(6).toString('hex')}`;
-    const newSlug = `${src.slug}-copy-${crypto.randomBytes(2).toString('hex')}`;
-    const now = new Date().toISOString();
-
-    db.prepare(
-      `INSERT INTO beats (id, slug, title, bpm, musical_key, genre, mood, tags_json, description, duration_sec, cover_url, preview_audio_path, private_mp3_path, private_wav_path, private_zip_path, waveform_json, status, is_vault, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)`,
-    ).run(
-      newId,
-      newSlug,
-      `${src.title} (Copy)`,
-      src.bpm,
-      src.musical_key,
-      src.genre,
-      src.mood,
-      src.tags_json,
-      src.description,
-      src.duration_sec,
-      src.cover_url,
-      src.preview_audio_path,
-      src.private_mp3_path,
-      src.private_wav_path,
-      src.private_zip_path,
-      src.waveform_json,
-      src.is_vault,
-      now,
-      now,
-    );
-
-    logAdminAudit(db, 'BEAT_DUPLICATED', 'beat', newId, { sourceId: src.id }, req.ip || '');
-    const created = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(newId) as Record<string, unknown>;
-    res.status(201).json({ beat: formatBeatRow(created) });
-  });
-
-  router.post('/admin/beats/:id/status', requireAdmin, (req, res) => {
-    const action = String(req.body?.action || '');
-    const db = getDb();
-    const beat = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(req.params.id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!beat) {
-      res.status(404).json({ error: 'Beat not found.' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    let nextStatus = beat.status as string;
-    let deletedAt = beat.deleted_at as string | null;
-    let archivedAt = beat.archived_at as string | null;
-    let soldAt = beat.exclusive_sold_at as string | null;
-
-    if (action === 'publish' || action === 'restore') {
-      nextStatus = 'published';
-      deletedAt = null;
-      archivedAt = null;
-    } else if (action === 'unpublish') {
-      nextStatus = 'draft';
-    } else if (action === 'archive') {
-      nextStatus = 'archived';
-      archivedAt = now;
-    } else if (action === 'mark_sold') {
-      nextStatus = 'sold_exclusively';
-      soldAt = soldAt || now;
-    } else {
-      res.status(400).json({ error: 'Unsupported beat status action.' });
-      return;
-    }
-
-    db.prepare(
-      `UPDATE beats SET status = ?, deleted_at = ?, archived_at = ?, exclusive_sold_at = ?, updated_at = ? WHERE id = ?`,
-    ).run(nextStatus, deletedAt, archivedAt, soldAt, now, beat.id);
-
-    if (nextStatus !== 'published') {
-      db.prepare(`UPDATE exclusive_reservations SET status = 'released' WHERE beat_id = ? AND status = 'active'`).run(
-        beat.id,
-      );
-    }
-
-    logAdminAudit(db, `BEAT_STATUS_${action.toUpperCase()}`, 'beat', String(beat.id), { nextStatus }, req.ip || '');
-    const updated = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(beat.id) as Record<string, unknown>;
-    res.json({ beat: formatBeatRow(updated) });
-  });
-
-  // Soft delete by default; permanent delete checks historical customer order preservation!
-  router.delete('/admin/beats/:id', requireAdmin, (req, res) => {
-    const db = getDb();
-    const beat = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(req.params.id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!beat) {
-      res.status(404).json({ error: 'Beat not found.' });
-      return;
-    }
-    const permanent = req.query.permanent === 'true';
-    const now = new Date().toISOString();
-
-    if (!permanent) {
-      db.prepare(
-        `UPDATE beats SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`,
-      ).run(now, now, beat.id);
-      db.prepare(`UPDATE exclusive_reservations SET status = 'released' WHERE beat_id = ? AND status = 'active'`).run(
-        beat.id,
-      );
-      logAdminAudit(db, 'BEAT_SOFT_DELETED', 'beat', String(beat.id), { title: beat.title }, req.ip || '');
-      res.json({ deleted: true, mode: 'soft', id: beat.id });
-      return;
-    }
-
-    // Permanent delete protection: preserve beats tied to any existing orders or download entitlements!
-    const orderLinks = (
-      db.prepare(`SELECT COUNT(*) as c FROM orders WHERE beat_id = ?`).get(beat.id) as { c: number }
-    ).c;
-    if (orderLinks > 0) {
-      res.status(409).json({
-        error:
-          'Permanent deletion blocked: this beat has existing customer orders, license agreements, or download entitlements that must be preserved. It remains safely removed from the public store in Trash/Archive.',
-      });
-      return;
-    }
-
-    const confirmTitle = String(req.body?.confirmTitle || req.query.confirmTitle || '').trim();
-    if (confirmTitle !== String(beat.title).trim()) {
-      res.status(400).json({ error: 'Permanent deletion requires typing the exact beat title.' });
-      return;
-    }
-
-    db.prepare(`DELETE FROM exclusive_reservations WHERE beat_id = ?`).run(beat.id);
-    db.prepare(`DELETE FROM beats WHERE id = ?`).run(beat.id);
-    logAdminAudit(db, 'BEAT_PERMANENTLY_DELETED', 'beat', String(beat.id), { title: beat.title }, req.ip || '');
-    res.json({ deleted: true, mode: 'permanent', id: beat.id });
   });
 
   // Orders & Customers
@@ -1666,7 +1252,7 @@ export function createApiRouter(): express.Router {
   router.post(
     '/admin/service-projects/:id/deliverable',
     requireAdmin,
-    adminAssetUploadMiddleware.single('deliverableFile'),
+    deliverableUpload.single('deliverableFile'),
     async (req, res) => {
       const db = getDb();
       const project = db
@@ -1674,6 +1260,11 @@ export function createApiRouter(): express.Router {
           `SELECT sp.*, o.order_number FROM service_projects sp JOIN orders o ON o.id = sp.order_id WHERE sp.id = ?`,
         )
         .get(req.params.id) as { id: string; order_id: string; order_number: string; email: string } | undefined;
+      if (req.file && !contentMatchesExtension(req.file.path, req.file.originalname)) {
+        fs.rmSync(req.file.path, { force: true });
+        res.status(400).json({ error: 'That file does not match its extension.' });
+        return;
+      }
       if (!project || !req.file) {
         if (req.file) fs.unlinkSync(req.file.path);
         res.status(400).json({ error: 'Project or deliverable file missing.' });
@@ -1732,6 +1323,10 @@ export function createApiRouter(): express.Router {
     }
 
     const priceUsd = req.body?.price_usd !== undefined ? Number(req.body.price_usd) : Number(lic.price_usd);
+    if (!Number.isFinite(priceUsd) || priceUsd < 1 || priceUsd > 100_000) {
+      res.status(400).json({ error: 'Enter a price of at least $1.' });
+      return;
+    }
     const description = req.body?.description !== undefined ? String(req.body.description) : (lic.description as string);
     const termsJson =
       req.body?.terms !== undefined ? JSON.stringify(req.body.terms) : (lic.terms_json as string);
@@ -1767,6 +1362,11 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Service not found.' });
       return;
     }
+    const nextPrice = req.body?.price_usd === undefined ? null : Number(req.body.price_usd);
+    if (nextPrice !== null && (!Number.isFinite(nextPrice) || nextPrice < 1 || nextPrice > 100_000)) {
+      res.status(400).json({ error: 'Enter a price of at least $1.' });
+      return;
+    }
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE service_configs
@@ -1781,7 +1381,7 @@ export function createApiRouter(): express.Router {
            updated_at = ?
        WHERE slug = ?`,
     ).run(
-      req.body?.price_usd !== undefined ? Number(req.body.price_usd) : null,
+      nextPrice,
       req.body?.description ?? null,
       req.body?.turnaround_text ?? null,
       req.body?.revisions_text ?? null,
@@ -1859,6 +1459,30 @@ export function createApiRouter(): express.Router {
 
   router.patch('/admin/settings', requireAdmin, (req, res) => {
     const db = getDb();
+    const choices: Record<string, string[]> = {
+      theme_preset: [...THEME_PRESETS.map((p) => p.id), 'custom'],
+      font_style: ['industrial', 'editorial', 'luxury_serif', 'modern_grotesque'],
+      border_radius_style: ['sharp', 'soft', 'rounded'],
+      motion_style: ['fluid', 'minimal'],
+      email_provider: ['resend', 'brevo'],
+    };
+    for (const [key, raw] of Object.entries((req.body || {}) as Record<string, unknown>)) {
+      const value = String(raw);
+      const problem =
+        value.length > 4000
+          ? 'is too long'
+          : key.endsWith('_color') && !/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value)
+            ? 'must be a hex color such as #C8FF00'
+            : choices[key] && !choices[key].includes(value)
+              ? 'has an unknown value'
+              : key === 'hero_image_url' && value && !/^(\/|https:\/\/)/.test(value)
+                ? 'must start with / or https://'
+                : null;
+      if (problem) {
+        res.status(400).json({ error: `${key.replace(/_/g, ' ')} ${problem}.`, field: key });
+        return;
+      }
+    }
     const allowedKeys = [
       'theme_preset',
       'bg_color',
@@ -1894,6 +1518,10 @@ export function createApiRouter(): express.Router {
       'hero_stat_2_sub',
       'hero_stat_3_title',
       'hero_stat_3_sub',
+      'show_hero_3d',
+      'show_about_section',
+      'about_headline',
+      'about_text',
       'show_catalog_section',
       'catalog_kicker',
       'catalog_headline',
@@ -2064,38 +1692,27 @@ export function createApiRouter(): express.Router {
     res.json({ cleared: true });
   });
 
-  router.post(
-    '/admin/site-image',
-    requireAdmin,
-    adminAssetUploadMiddleware.single('siteImage'),
-    (req, res) => {
+  router.post('/admin/site-image', requireAdmin, adminImageUpload.single('siteImage'), async (req, res, next) => {
+    try {
       if (!req.file) {
-        res.status(400).json({ error: 'No image file provided.' });
+        res.status(400).json({ error: 'Choose an image first.' });
         return;
       }
-      const targetKey = String(req.body?.targetKey || '');
-      const allowedTargets = new Set(['hero_image_url']);
-      const publicUrl = `/uploads/${path.basename(req.file.path)}`;
-
-      if (allowedTargets.has(targetKey)) {
+      const url = await processUploadedImage(req.file.path, PUBLIC_UPLOADS_DIR);
+      if (req.body?.targetKey === 'hero_image_url') {
         const db = getDb();
-        db.prepare(`INSERT OR REPLACE INTO site_settings (key, value_json, updated_at) VALUES (?, ?, ?)`).run(
-          targetKey,
-          JSON.stringify(publicUrl),
-          new Date().toISOString(),
-        );
-        logAdminAudit(db, 'SITE_IMAGE_UPLOADED', 'settings', targetKey, { url: publicUrl }, req.ip || '');
+        db.prepare(`INSERT OR REPLACE INTO site_settings (key, value_json, updated_at) VALUES ('hero_image_url', ?, ?)`).run(JSON.stringify(url), new Date().toISOString());
+        logAdminAudit(db, 'SITE_IMAGE_UPLOADED', 'settings', 'hero_image_url', { url }, req.ip || '');
       }
+      res.status(201).json({ url, targetKey: req.body?.targetKey || '' });
+    } catch (err) {
+      next(err);
+    }
+  });
 
-      res.status(201).json({ url: publicUrl, targetKey });
-    },
-  );
-
-  router.post('/admin/backup', requireAdmin, (req, res) => {
-    const db = getDb();
-    const pathOut = createDatabaseBackup('manual');
-    logAdminAudit(db, 'MANUAL_DB_BACKUP', 'database', 'sqlite', { pathOut }, req.ip || '');
-    res.json({ backupCreated: Boolean(pathOut), path: pathOut ? path.basename(pathOut) : null });
+  router.use('/admin', adminInsightRoutes());
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'Not found.' });
   });
 
   return router;

@@ -2,8 +2,9 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { ensureSeededBeatFiles, generateDeterministicWaveform } from './storage';
-import type { LicenseTerms } from '../src/types';
+import { ensureSeededBeatFiles, isGeneratedAssetPath, resolveConfinedPath, PRIVATE_BEATS_DIR } from './storage';
+import { analyzeAudioFile } from './media';
+import { THEME_PRESETS, type LicenseTerms } from '../src/types';
 
 const DB_PATH = path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/proddil0.db');
 const BACKUP_DIR = path.resolve(path.dirname(DB_PATH), 'backups');
@@ -17,13 +18,94 @@ export function getDb(): Database.Database {
   return dbInstance;
 }
 
-export function createDatabaseBackup(reason = 'auto'): string | null {
-  if (!fs.existsSync(DB_PATH)) return null;
+/** Flushes the write-ahead log into the main file so a copied data folder is complete. */
+export function closeDatabase(): void {
+  dbInstance?.pragma('wal_checkpoint(TRUNCATE)');
+  dbInstance?.close();
+  dbInstance = null;
+}
+
+export function getDatabasePaths() {
+  return { dbPath: DB_PATH, backupDir: BACKUP_DIR, dataDir: path.dirname(DB_PATH) };
+}
+
+/**
+ * Writes a consistent, self-contained copy of the database.
+ *
+ * The database runs in WAL mode, so copying only the .db file would silently drop
+ * any transaction that has not been checkpointed yet. VACUUM INTO reads through
+ * SQLite itself and always includes committed data.
+ */
+export function createDatabaseBackup(reason = 'auto', source?: Database.Database): string | null {
+  const db = source || dbInstance;
+  if (!db || !fs.existsSync(DB_PATH)) return null;
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupPath = path.join(BACKUP_DIR, `proddil0-${reason}-${stamp}.db`);
-  fs.copyFileSync(DB_PATH, backupPath);
+  db.prepare('VACUUM INTO ?').run(backupPath);
   return backupPath;
+}
+
+export interface BackupInfo {
+  name: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+const BACKUP_NAME = /^proddil0-[a-z0-9-]+-\d{4}-\d{2}-\d{2}T[\d-]+Z\.db$/;
+
+export function listDatabaseBackups(): BackupInfo[] {
+  if (!fs.existsSync(BACKUP_DIR)) return [];
+  return fs
+    .readdirSync(BACKUP_DIR)
+    .filter((name) => BACKUP_NAME.test(name))
+    .map((name) => {
+      const stat = fs.statSync(path.join(BACKUP_DIR, name));
+      return { name, size_bytes: stat.size, created_at: stat.mtime.toISOString() };
+    })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
+export function resolveBackupPath(name: string): string | null {
+  if (!BACKUP_NAME.test(name)) return null;
+  const full = path.join(BACKUP_DIR, name);
+  return fs.existsSync(full) ? full : null;
+}
+
+/** Keeps every manual and pre-change backup; prunes only the scheduled daily copies. */
+export function pruneAutomaticBackups(keep = 14): void {
+  const daily = listDatabaseBackups().filter((b) => b.name.startsWith('proddil0-daily-'));
+  for (const old of daily.slice(keep)) fs.rmSync(path.join(BACKUP_DIR, old.name), { force: true });
+}
+
+/**
+ * Replaces the live database with a backup. The current state is saved first, and
+ * the backup must pass an integrity check before anything is touched.
+ */
+export async function restoreDatabaseBackup(name: string): Promise<{ safetyBackup: string }> {
+  const source = resolveBackupPath(name);
+  if (!source) throw Object.assign(new Error('Backup not found.'), { statusCode: 404 });
+
+  const probe = new Database(source, { readonly: true });
+  try {
+    const check = probe.pragma('integrity_check', { simple: true });
+    const hasOrders = probe.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'`).get();
+    if (check !== 'ok' || !hasOrders) {
+      throw Object.assign(new Error('This backup failed its integrity check and was not restored.'), { statusCode: 422 });
+    }
+  } finally {
+    probe.close();
+  }
+
+  const safety = createDatabaseBackup('pre-restore');
+  if (!safety) throw new Error('Could not save the current database before restoring.');
+
+  dbInstance?.close();
+  dbInstance = null;
+  for (const suffix of ['-wal', '-shm']) fs.rmSync(`${DB_PATH}${suffix}`, { force: true });
+  fs.copyFileSync(source, DB_PATH);
+  await initDatabase();
+  return { safetyBackup: path.basename(safety) };
 }
 
 const DEFAULT_BASIC_TERMS: LicenseTerms = {
@@ -432,11 +514,96 @@ export async function initDatabase(): Promise<Database.Database> {
         CREATE INDEX IF NOT EXISTS idx_site_visitors_last_seen ON site_visitors(last_seen_at DESC);
       `,
     },
+    {
+      name: '003_platform_v3',
+      sql: `
+        ALTER TABLE beats ADD COLUMN featured INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE beats ADD COLUMN release_at TEXT;
+        ALTER TABLE beats ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE beats ADD COLUMN waveform_source TEXT NOT NULL DEFAULT '';
+
+        ALTER TABLE orders ADD COLUMN refunded_usd REAL NOT NULL DEFAULT 0;
+        ALTER TABLE orders ADD COLUMN discount_code TEXT;
+        ALTER TABLE orders ADD COLUMN review_reason TEXT;
+        ALTER TABLE orders ADD COLUMN customer_reported_tx TEXT;
+        ALTER TABLE orders ADD COLUMN customer_reported_at TEXT;
+        ALTER TABLE orders ADD COLUMN session_token TEXT;
+
+        ALTER TABLE webhook_events ADD COLUMN error_message TEXT;
+        ALTER TABLE webhook_events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1;
+
+        ALTER TABLE email_delivery_logs ADD COLUMN next_attempt_at TEXT;
+
+        CREATE TABLE play_events (
+          id TEXT PRIMARY KEY,
+          beat_id TEXT NOT NULL REFERENCES beats(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_play_events_beat ON play_events(beat_id, created_at);
+        CREATE INDEX idx_play_events_session ON play_events(session_id, beat_id, created_at);
+
+        CREATE TABLE discount_codes (
+          id TEXT PRIMARY KEY,
+          code TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          amount REAL NOT NULL,
+          applies_to TEXT NOT NULL DEFAULT 'all',
+          max_uses INTEGER,
+          used_count INTEGER NOT NULL DEFAULT 0,
+          expires_at TEXT,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE vaults (
+          id TEXT PRIMARY KEY,
+          token TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          recipient_name TEXT NOT NULL DEFAULT '',
+          message TEXT NOT NULL DEFAULT '',
+          password_hash TEXT,
+          allow_download INTEGER NOT NULL DEFAULT 0,
+          stream_source TEXT NOT NULL DEFAULT 'preview',
+          expires_at TEXT,
+          revoked_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE vault_items (
+          vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+          beat_id TEXT NOT NULL REFERENCES beats(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (vault_id, beat_id)
+        );
+        CREATE TABLE vault_events (
+          id TEXT PRIMARY KEY,
+          vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+          event_type TEXT NOT NULL,
+          beat_id TEXT,
+          visitor_key TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_vault_events_vault ON vault_events(vault_id, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_beats_status ON beats(status, is_vault, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_orders_email ON orders(customer_email);
+        CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(payment_status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_orders_paypal ON orders(paypal_order_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_capture ON orders(paypal_capture_id);
+        CREATE INDEX IF NOT EXISTS idx_tx_order ON payment_transactions(order_id);
+        CREATE INDEX IF NOT EXISTS idx_entitlements_order ON download_entitlements(order_id, revoked);
+        CREATE INDEX IF NOT EXISTS idx_uploads_project ON customer_uploads(service_project_id);
+        CREATE INDEX IF NOT EXISTS idx_email_status ON email_delivery_logs(status, next_attempt_at);
+        CREATE INDEX IF NOT EXISTS idx_visitors_first_seen ON site_visitors(first_seen_at);
+      `,
+    },
   ];
 
   const pending = migrations.filter((m) => !applied.has(m.name));
   if (pending.length > 0 && existingBeforeOpen) {
-    createDatabaseBackup('pre-migration');
+    createDatabaseBackup('pre-migration', db);
   }
 
   for (const m of pending) {
@@ -467,12 +634,77 @@ export async function initDatabase(): Promise<Database.Database> {
     );
   }
 
-  await seedInitialData(db);
+  await seedInitialData(db, existingBeforeOpen);
+  await refreshMissingWaveforms(db);
   dbInstance = db;
   return db;
 }
 
-async function seedInitialData(db: Database.Database): Promise<void> {
+/**
+ * Earlier versions stored a waveform derived from a hash of the slug and a
+ * hard-coded duration. Replace both with values measured from the actual preview.
+ */
+async function refreshMissingWaveforms(db: Database.Database): Promise<void> {
+  const rows = db
+    .prepare(`SELECT id, preview_audio_path FROM beats WHERE waveform_source != 'audio' AND preview_audio_path != ''`)
+    .all() as Array<{ id: string; preview_audio_path: string }>;
+  for (const row of rows) {
+    try {
+      const analysis = await analyzeAudioFile(resolveConfinedPath(PRIVATE_BEATS_DIR, row.preview_audio_path));
+      db.prepare(`UPDATE beats SET waveform_json = ?, duration_sec = ?, waveform_source = 'audio' WHERE id = ?`).run(
+        JSON.stringify(analysis.peaks),
+        Math.round(analysis.durationSec),
+        row.id,
+      );
+    } catch (err) {
+      // The file is missing or unreadable. Keep the row usable but do not show an invented waveform.
+      db.prepare(`UPDATE beats SET waveform_json = '[]', waveform_source = 'unreadable' WHERE id = ?`).run(row.id);
+      console.warn(`[prod.dil0] Could not analyse the preview for ${row.id}: ${(err as Error).message}`);
+    }
+  }
+}
+
+const DEMO_SLUGS = new Set([
+  'emerald-nocturne',
+  'velvet-session-99',
+  'after-hours-fader',
+  'midnight-session',
+  'rose-static',
+  'studer-reel-01',
+]);
+
+/**
+ * A storefront whose settings were never edited in the admin receives the new
+ * default look. As soon as an administrator has saved settings once, their theme
+ * and copy are left exactly as they are.
+ */
+function adoptNewDefaultsIfUntouched(db: Database.Database, defaults: Record<string, unknown>): void {
+  if (db.prepare(`SELECT 1 FROM site_settings WHERE key = 'defaults_version'`).get()) return;
+  const now = new Date().toISOString();
+  const customised = db
+    .prepare(`SELECT 1 FROM admin_audit_logs WHERE action IN ('SITE_SETTINGS_UPDATED', 'SITE_IMAGE_UPLOADED') LIMIT 1`)
+    .get();
+  if (!customised) {
+    // Demo tracks still carrying their original stock cover get the new artwork; edited or real beats do not.
+    const demoRows = db
+      .prepare(`SELECT id, slug, private_wav_path FROM beats WHERE cover_url LIKE '/src/assets/images/%'`)
+      .all() as Array<{ id: string; slug: string; private_wav_path: string }>;
+    for (const row of demoRows) {
+      if (DEMO_SLUGS.has(row.slug) && isGeneratedAssetPath(row.private_wav_path)) {
+        db.prepare(`UPDATE beats SET cover_url = ? WHERE id = ?`).run(`/art/${row.slug}-1200.webp`, row.id);
+      }
+    }
+
+    const keepOwn = new Set(['support_email', 'admin_notification_email', 'email_from', 'email_provider']);
+    const write = db.prepare(`INSERT OR REPLACE INTO site_settings (key, value_json, updated_at) VALUES (?, ?, ?)`);
+    for (const [key, value] of Object.entries(defaults)) {
+      if (!keepOwn.has(key) && !key.endsWith('_url')) write.run(key, JSON.stringify(value), now);
+    }
+  }
+  db.prepare(`INSERT INTO site_settings (key, value_json, updated_at) VALUES ('defaults_version', '3', ?)`).run(now);
+}
+
+async function seedInitialData(db: Database.Database, existingDatabase: boolean): Promise<void> {
   const now = new Date().toISOString();
 
   // 1. Seed Licenses (idempotent)
@@ -594,7 +826,9 @@ async function seedInitialData(db: Database.Database): Promise<void> {
 
   // 3. Seed Catalog Beats (only if beats table is completely empty)
   const beatCount = (db.prepare('SELECT COUNT(*) as c FROM beats').get() as { c: number }).c;
-  if (beatCount === 0) {
+  if (beatCount === 0 && !existingDatabase && process.env.SEED_DEMO_CATALOG !== 'false') {
+    // Demonstration catalog for a brand-new install. Every audio file is generated by
+    // code (see scripts/render-demo-audio.py), so production refuses to sell them.
     const seedDefinitions = [
       {
         id: 'beat_obsidian_protocol',
@@ -604,11 +838,10 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         musical_key: 'F# Minor',
         genre: 'Dark Trap',
         mood: 'Nocturnal · Heavy',
-        tags: ['emerald', 'analog', '808', 'late-night'],
-        description: 'Warm analog-saturated 808 movement layered with midnight synth chords and crisp human drum pockets.',
-        duration_sec: 168,
-        cover_url: '/src/assets/images/cover_emerald_nocturne_1797542038552.jpg',
-        is_vault: 0,
+        tags: ['808', 'dark', 'late-night'],
+        description: 'Slow-attack pads over a saturated 808 that slides between the kicks. Room left in the middle for a low vocal.',
+        cover_url: '/art/emerald-nocturne-1200.webp',
+        featured: 1,
         rootMidi: 42,
         seed: 1,
       },
@@ -619,12 +852,11 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         bpm: 138,
         musical_key: 'C Minor',
         genre: 'Experimental Hip-Hop',
-        mood: 'Warm · Velvet',
-        tags: ['experimental', 'analog', 'tube', '808'],
-        description: 'Tube-driven drum machine bounce gliding over lush midnight pads and organic vocal-ready space.',
-        duration_sec: 154,
-        cover_url: '/src/assets/images/cover_velvet_session_1797542038297.jpg',
-        is_vault: 0,
+        mood: 'Warm · Unstable',
+        tags: ['experimental', 'swing', 'detuned'],
+        description: 'Detuned keys on a swung grid. The drums sit slightly behind so the vocal can push.',
+        cover_url: '/art/velvet-session-99-1200.webp',
+        featured: 0,
         rootMidi: 36,
         seed: 2,
       },
@@ -634,13 +866,12 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         title: 'AFTER HOURS FADER',
         bpm: 148,
         musical_key: 'D Minor',
-        genre: 'Rage / Trap',
-        mood: 'Energetic · Raw',
-        tags: ['rage', 'hardware', 'synth', 'hard'],
-        description: 'Console-driven low end and punchy snare transients tracked live through analog preamps.',
-        duration_sec: 162,
-        cover_url: '/src/assets/images/studio_hero_producer_1797542037099.jpg',
-        is_vault: 0,
+        genre: 'Rage',
+        mood: 'Aggressive · Raw',
+        tags: ['rage', 'synth', 'hard'],
+        description: 'Clipped synth lead, fast hats and a kick that never leaves the front. Built for short, loud verses.',
+        cover_url: '/art/after-hours-fader-1200.webp',
+        featured: 0,
         rootMidi: 38,
         seed: 3,
       },
@@ -652,11 +883,10 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         musical_key: 'A Minor',
         genre: 'Ambient Trap',
         mood: 'Atmospheric · Intimate',
-        tags: ['ambient', 'late-night', 'minimal', 'melodic'],
-        description: 'Recorded after midnight on warm studio monitors with textured pads and spacious pocket drums.',
-        duration_sec: 174,
-        cover_url: '/src/assets/images/studio_about_session_1797542037781.jpg',
-        is_vault: 0,
+        tags: ['ambient', 'minimal', 'melodic'],
+        description: 'Wide pads and a half-time pocket. Drums stay out of the way for the first eight bars.',
+        cover_url: '/art/midnight-session-1200.webp',
+        featured: 0,
         rootMidi: 45,
         seed: 4,
       },
@@ -667,12 +897,11 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         bpm: 140,
         musical_key: 'G Minor',
         genre: 'Melodic Trap',
-        mood: 'Moody · Luxury',
-        tags: ['melodic', 'dark', 'rose', 'minimal'],
-        description: 'Sparse nocturnal chords and weighted sub-bass sculpted to sit behind commanding lead vocals.',
-        duration_sec: 158,
-        cover_url: '/src/assets/images/cover_velvet_session_1797542038297.jpg',
-        is_vault: 0,
+        mood: 'Moody · Melodic',
+        tags: ['melodic', 'bells', 'minimal'],
+        description: 'Bell melody with a long tail and a weighted sub. Hook-first arrangement.',
+        cover_url: '/art/rose-static-1200.webp',
+        featured: 0,
         rootMidi: 43,
         seed: 5,
       },
@@ -682,13 +911,12 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         title: 'STUDER REEL 01',
         bpm: 144,
         musical_key: 'E Minor',
-        genre: 'Analog Rare',
-        mood: 'Analog · Rare',
-        tags: ['exclusive-ready', 'tape', 'analog'],
-        description: 'Analog tape sketch — tape-saturated low-end swells and surgical drum programming.',
-        duration_sec: 182,
-        cover_url: '/src/assets/images/studio_vault_hardware_1797542038465.jpg',
-        is_vault: 0,
+        genre: 'Dark Trap',
+        mood: 'Industrial · Cold',
+        tags: ['industrial', 'metallic', '808'],
+        description: 'Metallic percussion and a distorted low end, arranged in hard cuts.',
+        cover_url: '/art/studer-reel-01-1200.webp',
+        featured: 0,
         rootMidi: 40,
         seed: 6,
       },
@@ -696,12 +924,13 @@ async function seedInitialData(db: Database.Database): Promise<void> {
 
     const files = await ensureSeededBeatFiles(seedDefinitions);
     const insertStmt = db.prepare(
-      `INSERT INTO beats (id, slug, title, bpm, musical_key, genre, mood, tags_json, description, duration_sec, cover_url, preview_audio_path, private_mp3_path, private_wav_path, private_zip_path, waveform_json, status, is_vault, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?)`,
+      `INSERT INTO beats (id, slug, title, bpm, musical_key, genre, mood, tags_json, description, duration_sec, cover_url, preview_audio_path, private_mp3_path, private_wav_path, private_zip_path, waveform_json, waveform_source, status, featured, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'audio', 'published', ?, ?, ?)`,
     );
 
     for (const b of seedDefinitions) {
       const f = files[b.id];
+      const analysis = await analyzeAudioFile(path.join(PRIVATE_BEATS_DIR, f.previewPath));
       insertStmt.run(
         b.id,
         b.slug,
@@ -712,14 +941,14 @@ async function seedInitialData(db: Database.Database): Promise<void> {
         b.mood,
         JSON.stringify(b.tags),
         b.description,
-        b.duration_sec,
+        Math.round(analysis.durationSec),
         b.cover_url,
         f.previewPath,
         f.mp3Path,
         f.wavPath,
         f.zipPath,
-        JSON.stringify(generateDeterministicWaveform(b.slug)),
-        b.is_vault,
+        JSON.stringify(analysis.peaks),
+        b.featured,
         now,
         now,
       );
@@ -727,71 +956,65 @@ async function seedInitialData(db: Database.Database): Promise<void> {
   }
 
   // 4. Seed Default Site Settings (Full Shopify-Style Storefront Controls)
+  const { id: presetId, label: _label, ...presetColors } = THEME_PRESETS.find((p) => p.id === 'obsidian_signal')!;
   const defaultSettings: Record<string, unknown> = {
-    theme_preset: 'forest_emerald',
-    bg_color: '#040D09',
-    surface_color: '#081811',
-    surface_alt_color: '#0F261C',
-    accent_color: '#10B981',
-    secondary_accent_color: '#F472B6',
-    text_color: '#F3F7F4',
-    muted_text_color: '#9DB3A6',
-    border_color: '#17382A',
-    font_style: 'editorial',
-    border_radius_style: 'soft',
+    theme_preset: presetId,
+    ...presetColors,
+    font_style: 'industrial',
+    border_radius_style: 'sharp',
     motion_style: 'fluid',
 
-    announcement_enabled: 'true',
-    announcement_text: 'Instant untagged WAV, MP3 & Trackout Stems delivered automatically after PayPal verification.',
-    announcement_link_label: 'Explore Catalog',
+    announcement_enabled: 'false',
+    announcement_text: 'Untagged MP3, WAV and stems unlock as soon as PayPal confirms your payment.',
+    announcement_link_label: 'Browse beats',
     brand_name: 'prod.dil0',
-    tagline: 'Independent Music Production & Licensing',
-    nav_catalog_label: 'Catalog',
+    tagline: 'Independent beats and licensing',
+    nav_catalog_label: 'Beats',
     nav_licenses_label: 'Licenses',
     nav_services_label: 'Services',
     nav_orders_label: 'Orders',
-    nav_cta_label: 'Browse Beats',
+    nav_cta_label: 'Browse beats',
 
-    hero_kicker: 'Independent Studio Craft · Nocturnal Analog & Modern Trap',
-    hero_headline: 'Human Soundscapes Built for Timeless Records.',
+    hero_kicker: 'Trap, rage and experimental production',
+    hero_headline: 'Heavy beats. Clear licenses.',
     hero_subheadline:
-      'Original instrumentals, exclusive rights with instant store removal, and precision vocal mixing crafted by real hands in a late-night studio.',
-    hero_primary_cta: 'Explore Beat Catalog',
-    hero_secondary_cta: 'Mix & Custom Production',
-    hero_image_url: '/src/assets/images/studio_hero_producer_1797542037099.jpg',
-    hero_stat_1_title: 'Basic Lease — $49.99',
-    hero_stat_1_sub: 'MP3 · WAV · Trackout Stems',
-    hero_stat_2_title: 'Exclusive Lease — $299.99',
-    hero_stat_2_sub: 'Immediate Store Removal',
-    hero_stat_3_title: 'Mix & Master — $69.99',
-    hero_stat_3_sub: 'Custom Beat — $399.00',
+      'Original instrumentals by prod.dil0. Hear the tagged preview, choose a license, and get the untagged files once your payment is confirmed.',
+    hero_primary_cta: 'Browse beats',
+    hero_secondary_cta: 'Compare licenses',
+    hero_image_url: '',
+    show_hero_3d: 'true',
 
     show_catalog_section: 'true',
-    catalog_kicker: '01. Instrumental Catalog',
-    catalog_headline: 'Studio Beats',
-    catalog_search_placeholder: 'Search title, key, BPM, mood...',
-    catalog_empty_text: 'No instrumentals match your active filter. Clear search or switch genre to view available beats.',
+    catalog_kicker: '',
+    catalog_headline: 'Beats',
+    catalog_search_placeholder: 'Title, mood, key, tag',
+    catalog_empty_text: 'Nothing matches these filters.',
     basic_button_prefix: 'Basic',
     exclusive_button_prefix: 'Exclusive',
 
     show_licenses_section: 'true',
-    licenses_kicker: '02. Clear Commercial Rights',
-    licenses_headline: 'Two Transparent Instrumental Licenses',
-    basic_badge_text: 'Limited Non-Exclusive',
-    exclusive_badge_text: 'Exclusive Rights + Auto Store Removal',
+    licenses_kicker: '',
+    licenses_headline: 'Two licenses. Read them before you buy.',
+    basic_badge_text: 'Non-exclusive',
+    exclusive_badge_text: 'Exclusive, removed from the store',
 
     show_services_section: 'true',
-    services_kicker: '03. Studio Engineering & Bespoke Work',
-    services_headline: 'Mix & Master · Custom Beat Production',
-    services_link_label: 'Open Full Services Intake',
-    services_cta_label: 'Submit Project Brief & Book',
-    services_page_kicker: 'Audio Engineering & Bespoke Production',
-    services_page_headline: 'Professional Studio Services',
+    services_kicker: '',
+    services_headline: 'Work with prod.dil0',
+    services_link_label: 'All service details',
+    services_cta_label: 'Start a brief',
+    services_page_kicker: '',
+    services_page_headline: 'Mixing, mastering and custom beats',
     services_page_intro:
-      'Dedicated project workflows engineered independently from beat leasing. Submit your sonic direction, upload stems after confirmation, and track every stage from intake to final master delivery.',
+      'Send the brief, pay, then upload your files. Every stage is tracked on your order page until the finished files are delivered.',
 
-    footer_copyright_text: 'Independent Music Production & Licensing',
-    footer_orders_label: 'Order Recovery',
+    show_about_section: 'true',
+    about_headline: 'One producer, start to finish',
+    about_text:
+      'prod.dil0 writes, mixes and licenses every beat in this store directly. There is no marketplace in between, so questions about a track, a license or a custom request go to the person who made it.',
+
+    footer_copyright_text: 'All instrumentals are owned by prod.dil0 and licensed, not sold.',
+    footer_orders_label: 'Find an order',
     footer_services_label: 'Services',
     support_email: process.env.SUPPORT_EMAIL || 'support@proddil0.com',
     instagram_url: '',
@@ -806,6 +1029,8 @@ async function seedInitialData(db: Database.Database): Promise<void> {
     email_provider: process.env.EMAIL_PROVIDER || 'resend',
   };
 
+  adoptNewDefaultsIfUntouched(db, defaultSettings);
+
   const upsertSetting = db.prepare(
     `INSERT OR IGNORE INTO site_settings (key, value_json, updated_at) VALUES (?, ?, ?)`,
   );
@@ -814,22 +1039,20 @@ async function seedInitialData(db: Database.Database): Promise<void> {
   }
 }
 
-export function generateOrderNumber(db: Database.Database): string {
-  const year = new Date().getFullYear();
+function nextSequence(db: Database.Database, table: 'orders' | 'receipts', column: string, prefix: string): string {
+  // MAX instead of COUNT: a count would reissue an existing number if a row were ever removed.
   const row = db
-    .prepare(`SELECT COUNT(*) as c FROM orders WHERE order_number LIKE ?`)
-    .get(`DIL0-${year}-%`) as { c: number };
-  const seq = (row.c + 1).toString().padStart(6, '0');
-  return `DIL0-${year}-${seq}`;
+    .prepare(`SELECT MAX(CAST(substr(${column}, ?) AS INTEGER)) AS n FROM ${table} WHERE ${column} LIKE ?`)
+    .get(prefix.length + 1, `${prefix}%`) as { n: number | null };
+  return `${prefix}${String((row.n || 0) + 1).padStart(6, '0')}`;
+}
+
+export function generateOrderNumber(db: Database.Database): string {
+  return nextSequence(db, 'orders', 'order_number', `DIL0-${new Date().getFullYear()}-`);
 }
 
 export function generateReceiptNumber(db: Database.Database): string {
-  const year = new Date().getFullYear();
-  const row = db
-    .prepare(`SELECT COUNT(*) as c FROM receipts WHERE receipt_number LIKE ?`)
-    .get(`RCPT-${year}-%`) as { c: number };
-  const seq = (row.c + 1).toString().padStart(6, '0');
-  return `RCPT-${year}-${seq}`;
+  return nextSequence(db, 'receipts', 'receipt_number', `RCPT-${new Date().getFullYear()}-`);
 }
 
 export function logAdminAudit(

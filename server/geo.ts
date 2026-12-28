@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import net from 'net';
 import type express from 'express';
+import { getSigningSecret } from './security';
 
 export interface ResolvedGeo {
   country_code: string;
@@ -12,7 +13,6 @@ export interface ResolvedGeo {
   ip_hash: string;
 }
 
-const IP_HASH_SALT = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 const geoCache = new Map<string, { expiresAt: number; data: Omit<ResolvedGeo, 'ip_hash'> }>();
 const CACHE_TTL_MS = 60 * 60 * 1000;
@@ -32,7 +32,7 @@ function countryNameFromCode(code: string): string {
 
 function hashIp(ip: string): string {
   if (!ip) return '';
-  return crypto.createHash('sha256').update(`${IP_HASH_SALT}:${ip}`).digest('hex').slice(0, 24);
+  return crypto.createHash('sha256').update(`${getSigningSecret()}:${ip}`).digest('hex').slice(0, 24);
 }
 
 function normalizeIp(raw: string): string {
@@ -211,8 +211,10 @@ export async function resolveVisitorGeo(req: express.Request): Promise<ResolvedG
     return { ...fromHeaders, ip_hash };
   }
 
-  // Skip outbound lookup during automated unit tests
-  if (process.env.NODE_ENV === 'test') {
+  // The city lookup sends the visitor's IP to ipwho.is. It can be switched off, and it is
+  // never used for visitors whose browser asks not to be tracked.
+  const optedOut = req.headers['sec-gpc'] === '1' || req.headers.dnt === '1';
+  if (process.env.NODE_ENV === 'test' || process.env.GEO_LOOKUP === 'off' || optedOut) {
     return { ...fromHeaders, ip_hash };
   }
 

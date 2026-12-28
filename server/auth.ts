@@ -1,12 +1,8 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getDb } from './db';
+import { getSigningSecret } from './security';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
-
-function getSigningSecret(): string {
-  return process.env.SESSION_SECRET?.trim() || EPHEMERAL_SECRET;
-}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -48,10 +44,8 @@ export function getAdminAuthStatus(): {
 export function verifyAdminCredentials(password: string): boolean {
   const envPass = process.env.ADMIN_PASSWORD?.trim();
   if (envPass) {
-    const a = Buffer.from(password);
-    const b = Buffer.from(envPass);
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
+    const digest = (v: string) => crypto.createHash('sha256').update(v).digest();
+    return crypto.timingSafeEqual(digest(password), digest(envPass));
   }
   const db = getDb();
   const row = db
