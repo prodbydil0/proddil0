@@ -31,6 +31,7 @@ A new store starts with six demo beats so there is something to look at. Their a
 | `npm test` | 36 server tests: payments, licenses, vaults, uploads, upgrade from version 2 |
 | `npm run test:e2e` | Browser tests, after a build. Needs Playwright |
 | `npm run test:all` | All of the above |
+| `npm run build:preview` | A clickable copy without a server, in `preview-dist/`. See [preview](preview/README.md) |
 | `npm run backup` | Database, audio, customer files and artwork in one ZIP |
 
 Tests use temporary folders and a local stand-in for PayPal. They never touch your data or real money.

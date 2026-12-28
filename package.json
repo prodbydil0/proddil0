@@ -13,7 +13,8 @@
     "test": "tsx tests/run-tests.ts && tsx tests/platform-tests.ts",
     "test:e2e": "tsx tests/e2e.ts",
     "backup": "tsx scripts/backup.ts",
-    "test:all": "npm run lint && npm run build && npm test && npm run test:e2e"
+    "test:all": "npm run lint && npm run build && npm test && npm run test:e2e",
+    "build:preview": "tsx preview/build.ts"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^6.0.0",

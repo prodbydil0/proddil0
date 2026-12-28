@@ -13,3 +13,4 @@ storage/
 *.db-shm
 prod-dil0-release.zip
 backups/
+preview-dist/
