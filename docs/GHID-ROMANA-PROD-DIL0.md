@@ -77,7 +77,7 @@ PayPal nu spune magazinului ce comandă s-a plătit. De aceea:
 Codurile de reducere și prețurile schimbate merg doar în acest mod. Butoanele fixe cer mereu prețul setat în PayPal.
 
 ### Moldova
-Moldova nu apare în lista PayPal pentru plata cu cardul direct în pagina ta. Verifică în contul tău, înainte de lansare, că poți **primi** plăți. Dacă nu poți, magazinul nu are cum să încaseze.
+Din sursele găsite, conturile din Moldova par să poată primi plăți, dar sursele nu sunt oficiale. Verifică în contul tău, înainte de lansare, că poți **primi** plăți. Plata cu cardul direct în pagină nu e inclusă, pentru că nu am găsit Moldova printre țările acceptate.
 
 ### Refund
 Îl faci din PayPal. În modul automat magazinul află singur, iar la refund complet oprește descărcările. În modul cu butoane, deschizi comanda la **Orders** și scrii suma la **Record a refund**. Asta doar notează refundul, nu mută bani.

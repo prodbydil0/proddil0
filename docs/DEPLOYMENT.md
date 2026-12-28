@@ -85,7 +85,7 @@ Try it first with `PAYPAL_MODE=sandbox` and a sandbox client ID and secret on a 
 | Files unlock | After your confirmation | Within seconds |
 | Discount codes, changed prices | Not possible | Work |
 
-**Moldova.** PayPal's list of countries for card fields on your own page does not include Moldova. Whether your account may receive payments, and which buttons it may show, depends on the account. Check it in PayPal before launch. The store offers PayPal only and shows no other method.
+**Moldova.** PayPal accounts in Moldova appear to be able to receive payments, but this comes from unofficial sources. Moldova was not found among the countries for card fields on your own page. The full official list could not be opened from the development environment. Check both in your PayPal account before launch. The store offers PayPal only and shows no other method.
 
 ## Upgrade from version 2
 
