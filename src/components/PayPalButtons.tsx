@@ -125,7 +125,8 @@ export const PayPalButtons = memo(function PayPalButtons({ clientId, hostedButto
           <button type="button" className="btn btn-line btn-sm mt-3" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
         </div>
       )}
-      <div ref={box} className={`rounded-theme ${ordersApi ? '' : 'bg-white p-3'} ${status === 'ready' ? '' : 'hidden'}`} />
+      {/* PayPal's frames are built for a light page. Inside a dark colour scheme browsers paint them a white backdrop. */}
+      <div ref={box} style={{ colorScheme: 'light' }} className={`rounded-theme ${ordersApi ? '' : 'bg-white p-3'} ${status === 'ready' ? '' : 'hidden'}`} />
     </div>
   );
 });

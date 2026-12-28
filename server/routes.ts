@@ -1145,8 +1145,8 @@ export function createApiRouter(): express.Router {
       .prepare(
         `SELECT customer_email, MAX(customer_name) as customer_name,
                 COUNT(*) as total_orders,
-                SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) as paid_orders,
-                SUM(CASE WHEN payment_status = 'paid' THEN total_usd ELSE 0 END) as total_spent_usd,
+                SUM(CASE WHEN payment_status IN ('paid', 'partially_refunded') AND is_demo = 0 THEN 1 ELSE 0 END) as paid_orders,
+                SUM(CASE WHEN payment_status IN ('paid', 'partially_refunded') AND is_demo = 0 THEN total_usd - refunded_usd ELSE 0 END) as total_spent_usd,
                 MAX(created_at) as last_activity
          FROM orders
          GROUP BY customer_email
@@ -1670,7 +1670,7 @@ export function createApiRouter(): express.Router {
     const countries = Array.from(countryMap.values()).sort(
       (a, b) => b.active_now - a.active_now || b.visitors - a.visitors,
     );
-    const mapPoints = visitors.filter((v) => v.latitude !== null && v.longitude !== null);
+    const mapPoints = visitors.filter((v) => v.latitude !== null && v.longitude !== null && (v.latitude !== 0 || v.longitude !== 0));
 
     res.json({
       range,

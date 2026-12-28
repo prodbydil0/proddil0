@@ -84,6 +84,8 @@ function extractClientIp(req: express.Request): string {
 }
 
 function parseCoord(val: unknown, min: number, max: number): number | null {
+  // Number('') is 0, which used to put every visitor without a location into the sea at 0°, 0°.
+  if (val === '' || val === null || val === undefined) return null;
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n) || n < min || n > max) return null;
   return n;

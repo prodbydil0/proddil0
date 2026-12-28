@@ -124,7 +124,7 @@ function Store({ path }: { path: string }) {
       <Header />
       <main id="main" tabIndex={-1} className="outline-none min-h-[70svh]">
         <Boundary key={path}>
-          <Suspense fallback={<div className="min-h-[80svh]" aria-busy="true" />}>
+          <Suspense fallback={<div className="min-h-svh" aria-busy="true" />}>
             <Page path={path} />
           </Suspense>
         </Boundary>

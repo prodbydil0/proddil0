@@ -229,6 +229,7 @@ function Project({ project, uploads, order, access, refresh, deliverable }: { pr
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const stage = stageOf(project.status);
+  const sent = uploads.filter((u) => u.uploaded_by !== 'admin');
   const open = !['Completed', 'Cancelled', 'Refunded'].includes(project.status) && !['refunded', 'cancelled'].includes(order.payment_status);
   const send = async (list: FileList | null) => {
     const files = Array.from(list || []);
@@ -267,9 +268,9 @@ function Project({ project, uploads, order, access, refresh, deliverable }: { pr
       </div>
       <div>
         <h3 className="font-semibold text-lg">Files you sent</h3>
-        {uploads.length > 0 ? (
+        {sent.length > 0 ? (
           <ul className="mt-3 border-t border-line">
-            {uploads.map((u) => <li key={u.id} className="flex gap-4 py-3 border-b border-line"><span className="flex-1 truncate">{u.original_filename}</span><span className="num text-muted">{fileSize(u.size_bytes)}</span></li>)}
+            {sent.map((u) => <li key={u.id} className="flex gap-4 py-3 border-b border-line"><span className="flex-1 truncate">{u.original_filename}</span><span className="num text-muted">{fileSize(u.size_bytes)}</span></li>)}
           </ul>
         ) : <p className="mt-2 text-muted">Nothing yet.</p>}
         {open && (

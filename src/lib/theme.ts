@@ -60,6 +60,8 @@ export function applyTheme(site: Partial<PublicSiteConfig>): void {
   const set = (name: string, value?: string) => value && root.style.setProperty(name, value);
   set('--bg', site.bg_color);
   root.style.background = site.bg_color || '';
+  // Checkboxes, scrollbars and date pickers follow the background.
+  if (site.bg_color) root.style.colorScheme = readableOn(site.bg_color) === '#080808' ? 'light' : 'dark';
   set('--surface', site.surface_color);
   set('--surface-alt', site.surface_alt_color);
   set('--border', site.border_color);

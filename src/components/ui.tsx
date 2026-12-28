@@ -114,6 +114,7 @@ export function Sheet({ open, onClose, title, children, side = 'right', wide = f
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
+    const opener = document.activeElement as HTMLElement | null;
     if (open && !d.open) {
       d.showModal();
       document.documentElement.style.overflow = 'hidden';
@@ -121,6 +122,8 @@ export function Sheet({ open, onClose, title, children, side = 'right', wide = f
     return () => {
       if (d.open) d.close();
       document.documentElement.style.overflow = '';
+      // React removes the dialog before the browser can hand focus back, so do it here.
+      if (open && opener?.isConnected) opener.focus({ preventScroll: true });
     };
   }, [open]);
   if (!open) return null;
