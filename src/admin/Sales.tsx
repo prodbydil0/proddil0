@@ -66,7 +66,27 @@ function OrderSheet({ order, onClose, onChanged }: { order: AdminOrder; onClose:
           <Section title="Cancel the order"><Confirm label="Cancel order" question="Cancel this unpaid order?" action="Cancel it" onConfirm={() => run(() => call(`/orders/${order.order_number}/cancel`, { method: 'POST' }), 'Order cancelled.').then((ok) => ok && onChanged())} /></Section>
         </>
       )}
+      {(order.payment_status === 'paid' || order.payment_status === 'partially_refunded') && (
+        <Section title="Record a refund" note="First refund the customer in PayPal. This only writes it down here. With automatic confirmation the store does this by itself."><RecordRefund order={order} onDone={onChanged} /></Section>
+      )}
     </Sheet>
+  );
+}
+
+function RecordRefund({ order, onDone }: { order: { order_number: string; total_usd: number; refunded_usd?: number }; onDone: () => void }) {
+  const { call, run } = useAdmin();
+  const [amount, setAmount] = useState('');
+  const [busy, setBusy] = useState(false);
+  return (
+    <form className="grid gap-4" onSubmit={async (e) => {
+      e.preventDefault();
+      setBusy(true);
+      if (await run(() => call(`/orders/${order.order_number}/record-refund`, { body: { refundedUsd: Number(amount) } }), 'Refund recorded. The customer has been told.')) onDone();
+      setBusy(false);
+    }}>
+      <Field label="Total refunded so far, USD" hint={`The full ${money(order.total_usd)} closes the downloads. A smaller amount keeps them open.`}><input className="input num" required type="number" step="0.01" min="0.01" max={order.total_usd} value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
+      <button className="btn btn-line justify-self-start" disabled={busy}>Record refund</button>
+    </form>
   );
 }
 

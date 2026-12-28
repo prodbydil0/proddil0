@@ -1,30 +1,26 @@
 @echo off
-title prod.dil0 — Installer
-echo ========================================================
-echo   prod.dil0 Website V2.0 — Dependency Setup
-echo ========================================================
-echo.
-
+title prod.dil0 - Install
+cd /d "%~dp0"
 where node >nul 2>nul
 if %errorlevel% neq 0 (
-  echo [ERROR] Node.js is not installed. Please install Node.js 20+ from https://nodejs.org/
+  echo Node.js is missing. Install version 22 or newer from https://nodejs.org/ and run this file again.
   pause
   exit /b 1
 )
-
-if not exist ".env" (
-  echo Creating .env from .env.example...
-  copy ".env.example" ".env" >nul
-)
-
-echo Installing npm dependencies...
-call npm install
+node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)"
 if %errorlevel% neq 0 (
-  echo [ERROR] npm install failed.
+  echo Your Node.js is too old. Install version 22 or newer from https://nodejs.org/
   pause
   exit /b 1
 )
-
+if not exist ".env" copy ".env.example" ".env" >nul
+echo Installing. This can take a few minutes.
+call npm ci
+if %errorlevel% neq 0 (
+  echo The installation failed. Check your internet connection and run this file again.
+  pause
+  exit /b 1
+)
 echo.
-echo [OK] Installation complete! Run START-WEBSITE.bat to launch http://localhost:3000
+echo Done. Open START-WEBSITE.bat.
 pause

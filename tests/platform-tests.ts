@@ -285,6 +285,21 @@ try {
     assert.ok(Math.abs(revenueBefore - revenueAfter - 39.99) < 0.01);
   });
 
+  await test('A refund made in PayPal can be recorded by hand, only by the administrator and only up to the total', async () => {
+    const unpaid = (await checkout(beats[4].id, 'basic_lease')).data;
+    const record = (orderNumber: string, refundedUsd: unknown, headers?: Record<string, string>) => api('POST', `/api/admin/orders/${orderNumber}/record-refund`, { refundedUsd }, headers);
+    assert.strictEqual((await record(unpaid.orderNumber, 49.99, admin)).status, 409);
+    const o = await buy(beats[4].id, 'basic_lease');
+    assert.strictEqual((await record(o.orderNumber, 49.99)).status, 401);
+    for (const bad of [0, -5, 60, 'x', null]) assert.strictEqual((await record(o.orderNumber, bad, admin)).status, 400);
+    assert.strictEqual((await record(o.orderNumber, 20, admin)).status, 200);
+    assert.strictEqual((await lookup(o)).data.order.payment_status, 'partially_refunded');
+    assert.strictEqual((await record(o.orderNumber, 20, admin)).status, 400, 'the same total twice');
+    assert.strictEqual((await record(o.orderNumber, 49.99, admin)).status, 200);
+    assert.strictEqual((await lookup(o)).data.order.payment_status, 'refunded');
+    assert.strictEqual((await fetch(`${base}/api/orders/${o.orderNumber}/license.pdf?token=${o.accessToken}`)).status, 400);
+  });
+
   await test('Discount codes are priced on the server, limited, and counted only when paid', async () => {
     const made = await api('POST', '/api/admin/discounts', { code: 'launch20', kind: 'percent', amount: 20, applies_to: 'basic_lease', max_uses: 1 }, admin);
     assert.strictEqual(made.status, 201);

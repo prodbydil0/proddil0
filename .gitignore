@@ -12,3 +12,4 @@ storage/
 *.db-wal
 *.db-shm
 prod-dil0-release.zip
+backups/

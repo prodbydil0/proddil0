@@ -23,6 +23,16 @@ function canRunLive(): boolean {
   );
 }
 
+/** False when the browser would draw 3D on the processor. That works, but every click would feel slow. */
+function hasGraphicsChip(): boolean {
+  const gl = document.createElement('canvas').getContext('webgl2', { failIfMajorPerformanceCaveat: true });
+  if (!gl) return false;
+  const info = gl.getExtension('WEBGL_debug_renderer_info');
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return !/swiftshader|llvmpipe|softpipe|software|basic render/i.test(name);
+}
+
 function Emblem({ accent, second, live }: { accent: string; second: string; live: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [ready, setReady] = useState(false);
@@ -34,7 +44,7 @@ function Emblem({ accent, second, live }: { accent: string; second: string; live
 
     const start = async () => {
       const node = canvas.current;
-      if (cancelled || !node) return;
+      if (cancelled || !node || !hasGraphicsChip()) return;
       try {
         const [{ createEmblem }, { connectAnalyser, readBands }] = await Promise.all([import('../hero/emblem'), import('../hero/analyser')]);
         if (cancelled) return;
@@ -132,7 +142,7 @@ function Emblem({ accent, second, live }: { accent: string; second: string; live
       <img
         src="/art/emblem-1200.webp"
         srcSet="/art/emblem-600.webp 760w, /art/emblem-1200.webp 1400w"
-        sizes="(min-width:1024px) 58vw, 100vw"
+        sizes="(min-width:1024px) 58vw, 90vw"
         alt=""
         width={1400}
         height={1500}

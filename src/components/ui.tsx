@@ -144,12 +144,12 @@ export function Sheet({ open, onClose, title, children, side = 'right', wide = f
           side === 'full' ? 'left-0 animate-[fade_.2s]' : `w-full ${wide ? 'max-w-[720px]' : 'max-w-[540px]'} border-l border-line animate-[slide-in_.42s_var(--ease)]`
         }`}
       >
-        <header className="flex items-center justify-between gap-4 h-16 px-5 sm:px-8 border-b border-line flex-none pt-[env(safe-area-inset-top)] box-content">
+        <div className="flex items-center justify-between gap-4 h-16 px-5 sm:px-8 border-b border-line flex-none pt-[env(safe-area-inset-top)] box-content">
           <h2 id={heading} className="font-semibold text-[1.0625rem] truncate">{title}</h2>
           <button type="button" className="icon-btn -mr-2.5" onClick={onClose} aria-label="Close">
             <X size={22} strokeWidth={1.75} />
           </button>
-        </header>
+        </div>
         <div className="flex-1 overflow-y-auto overscroll-contain px-5 sm:px-8 py-7 pb-[calc(2.5rem+env(safe-area-inset-bottom))]">{children}</div>
       </div>
     </dialog>

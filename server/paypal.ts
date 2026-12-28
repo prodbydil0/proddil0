@@ -984,6 +984,16 @@ async function applyRefund(resource: PayPalWebhookResource, eventType: string): 
   const full = eventType === 'PAYMENT.CAPTURE.REVERSED';
   const previous = (db.prepare(`SELECT refunded_usd FROM orders WHERE id = ?`).get(order.id) as { refunded_usd: number }).refunded_usd;
   const refunded = full ? order.total_usd : Math.min(order.total_usd, totalReported || previous + thisRefund);
+  await recordRefund(order, refunded, eventType);
+  return 'processed';
+}
+
+type RefundableOrder = { id: string; order_number: string; customer_email: string; total_usd: number };
+
+/** Writes down a refund that already happened at PayPal. It never moves money. */
+async function recordRefund(order: RefundableOrder, refunded: number, eventType: string): Promise<void> {
+  const db = getDb();
+  const nowIso = new Date().toISOString();
   const isFull = refunded >= order.total_usd - 0.01;
 
   db.transaction(() => {
@@ -1014,7 +1024,22 @@ async function applyRefund(resource: PayPalWebhookResource, eventType: string): 
       ? `$${refunded.toFixed(2)} was refunded for order #${order.order_number}. The download links and license for this order are no longer active. Questions: ${cfg.supportEmail}.`
       : `$${refunded.toFixed(2)} of $${order.total_usd.toFixed(2)} was refunded for order #${order.order_number}. Your downloads and license stay active. Questions: ${cfg.supportEmail}.`,
   }).catch(() => undefined);
-  return 'processed';
+}
+
+/** For Hosted Buttons, where PayPal does not tell the store about refunds. The amount is the total refunded so far. */
+export async function recordManualRefund(orderNumber: string, totalRefunded: number): Promise<void> {
+  const order = getDb()
+    .prepare(`SELECT id, order_number, customer_email, total_usd, refunded_usd, payment_status FROM orders WHERE order_number = ?`)
+    .get(orderNumber) as (RefundableOrder & { refunded_usd: number; payment_status: string }) | undefined;
+  if (!order) throw new CheckoutError('Order not found.', 404, 'not_found');
+  if (order.payment_status !== 'paid' && order.payment_status !== 'partially_refunded') {
+    throw new CheckoutError('Only a paid order can be marked as refunded.', 409, 'not_paid');
+  }
+  const amount = Math.round(totalRefunded * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= order.refunded_usd || amount > order.total_usd) {
+    throw new CheckoutError(`Enter an amount above $${order.refunded_usd.toFixed(2)} and up to $${order.total_usd.toFixed(2)}.`, 400, 'bad_amount');
+  }
+  await recordRefund(order, amount, 'ADMIN_RECORDED');
 }
 
 /** Statuses that mean an event was fully handled. 'verified' is what version 2 stored on success. */

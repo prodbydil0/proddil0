@@ -87,7 +87,7 @@ function VaultForm({ vault, onClose, onSaved }: { vault: Vault | null; onClose: 
                     <button type="button" className="icon-btn" disabled={!i} aria-label={`Move ${b.title} up`} onClick={() => move(i, -1)}><ArrowUp size={17} /></button>
                     <button type="button" className="icon-btn" disabled={i === ids.length - 1} aria-label={`Move ${b.title} down`} onClick={() => move(i, 1)}><ArrowDown size={17} /></button>
                     <button type="button" className="icon-btn" aria-label={`Remove ${b.title}`} onClick={() => setIds(ids.filter((x) => x !== id))}><X size={17} /></button></li>); })}</ol>}
-                <select className="input" aria-label="Add a track" value="" onChange={(e) => e.target.value && setIds([...ids, e.target.value])}><option value="">Add a track</option>{usable.filter((b) => !ids.includes(b.id)).map((b) => <option key={b.id} value={b.id}>{b.title}{b.is_vault ? ' (vault only)' : b.status === 'draft' ? ' (draft)' : ''}</option>)}</select>
+                <select className="input" aria-label="Add a track" value="" onChange={(e) => e.target.value && setIds([...ids, e.target.value])}><option value="">Add a track</option>{usable.filter((b) => !ids.includes(b.id)).map((b) => { const silent = f.stream_source === 'preview' ? !b.has_preview : !b.has_mp3 && !b.has_wav; return <option key={b.id} value={b.id} disabled={silent}>{b.title}{silent ? ' (nothing to play yet)' : b.is_vault ? ' (vault only)' : b.status === 'draft' ? ' (draft)' : ''}</option>; })}</select>
               </>
             );
           }}</Loadable>

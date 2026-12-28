@@ -98,7 +98,7 @@ export const Section = ({ title, note, children, action }: { title: string; note
 export function Table({ head, children, empty, count, className = '' }: { className?: string; head: string[]; children: React.ReactNode; empty: string; count: number }) {
   if (!count) return <p className="border-y border-line py-10 text-muted">{empty}</p>;
   return (
-    <div className={`relative overflow-x-auto border-y border-line ${className}`} tabIndex={0} role="region" aria-label="Table">
+    <div className={`relative overflow-x-auto border-y border-line ${className}`} tabIndex={0} role="region" aria-label={`Table: ${head.filter(Boolean).join(', ')}`}>
       <table className="w-full text-left text-[0.9375rem]">
         <thead><tr className="text-muted text-sm">{head.map((h, i) => <th key={i} scope="col" className="font-medium py-2.5 pr-5 whitespace-nowrap">{h || <span className="visually-hidden">Actions</span>}</th>)}</tr></thead>
         <tbody className="[&>tr]:border-t [&>tr]:border-line [&_td]:py-3 [&_td]:pr-5 [&_td]:align-middle">{children}</tbody>

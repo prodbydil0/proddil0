@@ -1,57 +1,152 @@
-# Ghid Complet pentru Începători — prod.dil0 Studio Storefront & Admin
+# Ghidul tău pentru magazinul prod.dil0
 
-Acest ghid explică pas cu pas cum personalizezi, administrezi, testezi și publici gratuit platforma **prod.dil0** (versiune finală de producție, fără mod demo).
+Butoanele din admin sunt în engleză. Aici le găsești scrise exact ca pe ecran.
 
----
+- **Magazinul:** `https://domeniul-tau/`
+- **Adminul tău:** `https://domeniul-tau/studio-admin`. Nu apare nicăieri în magazin. Salvează-l la favorite.
 
-## 1. Două linkuri complet separate (Clienți vs. Admin)
-1. **Linkul public pentru clienți:** `https://domeniul-tau/`
-   - Clienții văd exclusiv magazinul de beat-uri (`Catalog`, `Licenses`, `Services`, `Orders`) în format curat cu fotografii landscape `4:3`.
-   - Nu există niciun buton sau link către panoul de administrare în meniu sau footer.
-2. **Linkul tău privat de Studio Admin:** `https://domeniul-tau/studio-admin` (sau `/admin`)
-   - De aici modifici orice text, titlu, culoare, font, poză, beat, preț, licență și comandă.
-   - Poți copia ambele linkuri cu un singur click direct din bara de sus a panoului Admin.
+## 1. Pornești magazinul pe calculator
 
-## 2. Personalizare completă tip Shopify (`Storefront Customizer`)
-1. Intră pe `/studio-admin` și apasă **Storefront Customizer** (sau **Edit Theme & Copy**).
-2. **Colors, Fonts & Style:**
-   - Alege tema implicită **Forest Emerald & Rose** (verde închis + emerald + roz), **Velvet Rose & Noir**, **Rose Accent on Dark Pine**, sau ajustează manual orice culoare din cele 8 color-pickere.
-   - Schimbă fonturile, colțurile (sharp/soft/rounded) și intensitatea animațiilor.
-3. **Section Toggles & Photos:**
-   - Ascunde sau afișează orice secțiune (bara de anunțuri, catalogul, licențele, serviciile).
-   - Încarcă propria fotografie Hero de studio (`4:3` landscape) direct din computer.
-4. **Header, Announcement & Hero / Catalog / Footer Text:**
-   - Modifică fiecare propoziție, titlu, kicker, etichete de meniu (`Catalog`, `Licenses`, `Services`, `Orders`), text de buton, mesaj de căutare și linkurile de Instagram / YouTube / Spotify / SoundCloud / Discord.
+1. Instalează [Node.js](https://nodejs.org/) versiunea 22 sau mai nouă.
+2. Deschide `INSTALL.bat`. Doar prima dată.
+3. Deschide `START-WEBSITE.bat` și lasă fereastra deschisă cât lucrezi.
+4. Mergi la `http://localhost:3000/studio-admin` și alege o parolă.
 
-## 3. Cum încarci, editezi și ștergi beat-uri
-1. Din `/studio-admin` → **Upload Beat** încarci cover-ul dorit (`4:3` landscape, se adaptează automat cu `object-cover`), preview-ul cu tag, plus fișierele private (`MP3`, `WAV`, `Trackout Stems ZIP`).
-2. **Soft Delete:** Apasă **Delete** pe un beat → dispare instant din magazin, dar clienții anteriori își păstrează contractele și descărcările. Îl poți restaura oricând din **Deleted / Trash**.
-3. **Permanent Delete:** Șterge definitiv un beat (protejat cu blocare automată dacă beat-ul are deja comenzi plătite).
+`STOP-WEBSITE.bat` oprește magazinul. `UPDATE.bat` face un backup și instalează versiunea nouă, dacă ai luat proiectul cu Git.
 
-## 4. Plăți PayPal reale (Fără Demo Mode)
-Platforma este pregătită de producție (`NO DEMO`):
-- **Basic Lease ($49.99):** Hosted Button `PZJ83EHPPB5LN`
-- **Exclusive Lease ($299.99):** Hosted Button `QB2KMZ75PUNU6`
-- **Custom Beat Lease ($399.00):** Hosted Button `2Z9VQHNBSGEG8`
-- **Mix & Master ($69.99):** Hosted Button `QY6K8NED58S4J`
+Pe un server public, la prima intrare adminul cere și un cod. Codul e scris în logul serverului. Așa nimeni nu poate pune parola înaintea ta.
 
-Pentru confirmare automată în timp real prin **PayPal Orders API v2** și eliminare automată a beat-urilor vândute exclusiv:
-1. Intră în https://developer.paypal.com/dashboard/ → **Apps & Credentials** → **Live**.
-2. Copiază **Secret Key** și setează în variabilele de mediu `PAYPAL_CLIENT_SECRET=...`.
-3. Adaugă webhook-ul `https://domeniul-tau/api/webhooks/paypal` (`PAYMENT.CAPTURE.COMPLETED`, `PAYMENT.CAPTURE.REFUNDED`) și setează `PAYPAL_WEBHOOK_ID=...`.
+**Ai uitat parola?** Scrie una nouă la `ADMIN_PASSWORD=` în fișierul `.env` și repornește.
 
-## 5. Email-uri automate & Notificări Gmail
-1. Creează un cont gratuit pe **Resend** (https://resend.com — 3.000 email-uri/lună gratuit).
-2. Verifică domeniul tău cu înregistrările DNS (SPF/DKIM) și setează `RESEND_API_KEY`, `EMAIL_FROM`, și `ADMIN_NOTIFICATION_EMAIL="adresa.ta@gmail.com"`.
+## 2. Beat-uri
 
-## 6. Cea mai ușoară metodă 100% GRATUITĂ de publicare & Domeniul `proddilo`
-1. **Încărcare cod pe GitHub (Gratuit):** Creează un repo privat gratuit pe GitHub și urcă codul proiectului.
-2. **Hosting Node.js 100% Gratuit (fără card obligatoriu pe Render):**
-   - Creează cont gratuit pe **Render.com** → **New Web Service** → conectează repo-ul GitHub.
-   - Build Command: `npm install && npm run build`
-   - Start Command: `npm start`
-   - Adaugă variabilele de mediu (`NODE_ENV=production`, `ADMIN_PASSWORD`, `SESSION_SECRET`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `RESEND_API_KEY`, `ADMIN_NOTIFICATION_EMAIL`).
-   - *Notă tehnică importantă:* planurile 100% gratuite de pe Render/Koyeb au disc efemer (la repornire fișierele locale din `data/` și `storage/` se resetează dacă nu ai disc persistent). Pentru stocare permanentă fără costuri poți folosi un disc persistent (~$1–$7/lună) sau baza de date gratuită PostgreSQL (Neon/Supabase) + Cloudflare R2 (10 GB gratuit/lună) la scalare.
-3. **Domeniul `proddilo`:**
-   - **Subdomeniu 100% gratuit:** `proddilo.onrender.com` sau `proddilo.koyeb.app` (sau `proddilo.duckdns.org` redirecționat gratis către hosting).
-   - **Domeniu propriu `.com` (`proddilo.com`):** domeniile de top `.com` nu sunt gratuite la registrare; cele mai ieftine prețuri reale (fără adaos și fără taxă de privacy) sunt pe **Cloudflare Registrar** (~$11.17/an) sau **Porkbun** (~$11.81/an), cu verificare instantanee a disponibilității înainte de achiziție.
+### Adaugi un beat
+1. **Beats**, apoi **Add a beat**.
+2. Trage fișierele în pagină: coperta, preview-ul cu tag, MP3, WAV și ZIP-ul cu stems. Dacă numele fișierului conține titlul, BPM-ul și tonalitatea, ele se completează singure. Exemplu: `Night Drive 142bpm F#min.wav`.
+3. **Save and publish** îl pune în magazin. **Save as draft** îl ține ascuns.
+
+Preview-ul trebuie să fie altă înregistrare decât MP3-ul fără tag. Magazinul refuză același fișier, ca să nu dai beat-ul gratis din greșeală.
+
+Pentru lansare la o dată anume, completează **Release date**. Beat-ul apare singur atunci.
+
+### Mai multe deodată
+**Upload several**, apoi tragi toate fișierele. Se grupează după titlu și se salvează ca drafturi.
+
+### Restul
+| Vrei să | Apasă |
+| --- | --- |
+| Ascunzi un beat pentru un timp | **Hide**. Îl pui înapoi cu **Publish** |
+| Îl scoți din magazin | **Remove**. Îl găsești la **Removed**, cu **Restore** |
+| Îl ștergi de tot | În **Removed**, **Delete**. Nu merge dacă are comenzi plătite |
+| Îl pui primul pe pagină | **Edit**, bifează **Feature on the home page** |
+| L-ai vândut în altă parte | **Edit**, **Mark as sold elsewhere** |
+
+Clienții care au cumpărat deja își păstrează fișierele și contractul, orice faci cu beat-ul.
+
+Cele șase beat-uri de la început sunt demo, cu sunet făcut de cod. Pe site-ul public nu pot fi cumpărate. Înlocuiește-le cu ale tale.
+
+## 3. Cum arată magazinul
+
+**Design and text.** În dreapta vezi magazinul în timp ce modifici, pe telefon, tabletă sau calculator. Vizitatorii văd schimbarea doar după ce apeși butonul **Publish** cu numărul de modificări. **Discard** renunță la modificări.
+
+- Teme gata făcute: Obsidian & Electric Lime (nouă), Forest Emerald & Rose și celelalte din versiunea veche.
+- Culori, fonturi, colțuri, animații, texte, imaginea principală, linkuri sociale, secțiuni ascunse sau vizibile.
+
+Ce ai personalizat în versiunea veche a rămas la fel.
+
+## 4. Bani
+
+Magazinul acceptă doar PayPal și lucrează în unul din două moduri.
+
+### Acum: butoanele tale PayPal (Hosted Buttons)
+PayPal nu spune magazinului ce comandă s-a plătit. De aceea:
+
+1. Clientul plătește și îți trimite din pagina comenzii codul tranzacției.
+2. La **Payments** apare **Customers waiting for you**.
+3. Caută codul în PayPal, la Activity. Verifică suma, moneda și că banii au ajuns.
+4. Confirmă. Clientul primește fișierele și email-ul.
+
+**Nu confirma niciodată fără să vezi banii în PayPal.** Un cod trimis de client nu e o dovadă.
+
+### Recomandat: confirmare automată
+1. Intră pe [developer.paypal.com](https://developer.paypal.com/dashboard/), **Apps & Credentials**, **Live**.
+2. Copiază **Secret** în `.env`, la `PAYPAL_CLIENT_SECRET=`.
+3. Adaugă un webhook la adresa `https://domeniul-tau/api/webhooks/paypal`, cu evenimentele `PAYMENT.CAPTURE.COMPLETED`, `PAYMENT.CAPTURE.DENIED`, `PAYMENT.CAPTURE.REFUNDED` și `PAYMENT.CAPTURE.REVERSED`.
+4. Copiază **Webhook ID** la `PAYPAL_WEBHOOK_ID=` și repornește.
+
+Codurile de reducere și prețurile schimbate merg doar în acest mod. Butoanele fixe cer mereu prețul setat în PayPal.
+
+### Moldova
+Moldova nu apare în lista PayPal pentru plata cu cardul direct în pagina ta. Verifică în contul tău, înainte de lansare, că poți **primi** plăți. Dacă nu poți, magazinul nu are cum să încaseze.
+
+### Refund
+Îl faci din PayPal. În modul automat magazinul află singur, iar la refund complet oprește descărcările. În modul cu butoane, deschizi comanda la **Orders** și scrii suma la **Record a refund**. Asta doar notează refundul, nu mută bani.
+
+Un beat exclusiv nu revine singur în magazin după refund.
+
+### Prețuri și licențe
+**Licenses and prices.** Orice schimbare e valabilă doar pentru comenzile noi. În modul cu butoane, un preț diferit de cel din PayPal blochează cumpărarea acelui produs.
+
+Textele licențelor sunt cele din versiunea veche. Arată-le unui jurist înainte să vinzi mult.
+
+## 5. Comenzi, clienți și servicii
+
+- **Overview** îți arată întâi ce te așteaptă, apoi vânzările, ascultările și vizitele. Toate cifrele vin din baza ta de date.
+- **Orders**: fiecare comandă, cu fișiere, contract și plată.
+- **Service projects**: comenzile de Mix & Master și Custom Beat. Vezi cererea, descarci fișierele clientului, schimbi statusul și urci rezultatul.
+- **Customers** și **Discount codes**.
+
+## 6. Linkuri private pentru artiști și label-uri
+
+1. **Private vaults**, **Create a vault**.
+2. Alege piesele. Poți folosi și beat-uri nepublicate.
+3. Opțional: mesaj personal, parolă, dată de închidere, descărcare permisă.
+4. **Create vault** îl salvează, apoi **Copy link**.
+
+Vezi de câte ori s-a deschis și ce s-a ascultat. **Revoke** închide linkul imediat. Trimite parola separat de link.
+
+Oricine are linkul poate înregistra ce aude. Pentru piese importante lasă varianta cu tag.
+
+## 7. Email-uri
+
+1. Fă cont la [Resend](https://resend.com) sau [Brevo](https://www.brevo.com).
+2. Verifică domeniul cu înregistrările DNS pe care ți le dau.
+3. Pune cheia în `.env`, la `RESEND_API_KEY=` sau `BREVO_API_KEY=`.
+4. În admin, la **Settings**, completează **Sender**, **Support email** și **Your email**.
+
+Fără cheie, email-urile se văd la **Emails**, dar nu pleacă. Clientul își găsește oricum fișierele pe pagina comenzii.
+
+## 8. Backup
+
+- În fiecare zi se face singur o copie a bazei de date. Se păstrează 14 zile.
+- **BACKUP.bat** face un ZIP cu tot: baza de date, muzica, fișierele clienților și coperțile. Fă-l o dată pe săptămână și copiază ZIP-ul în altă parte.
+- **Backup and export** din admin descarcă baza de date și liste pentru Excel. Tot acolo poți restaura o copie.
+
+ZIP-ul conține date despre clienți și masterele tale. Nu-l trimite nimănui.
+
+## 9. Publici magazinul
+
+Pașii compleți sunt în [DEPLOYMENT.md](DEPLOYMENT.md). Pe scurt:
+
+1. Alege un hosting cu **disc persistent**. Planurile gratuite fără disc șterg beat-urile și comenzile la fiecare repornire. Ghidul vechi le recomanda. Nu le folosi pentru vânzări reale.
+2. Pune variabilele din `.env.example`, cu `NODE_ENV=production` și `APP_URL=https://domeniul-tau`.
+3. Leagă domeniul și verifică să meargă `https://`.
+4. Fă o cumpărare de test în PayPal Sandbox, apoi una reală mică, și dă refund.
+
+### Înainte de lansare
+- [ ] Beat-urile demo sunt înlocuite sau scoase
+- [ ] Contul PayPal poate primi plăți
+- [ ] La cumpărarea de test a ajuns email-ul, și nu în Spam
+- [ ] Parola de admin e lungă și nu o mai folosești nicăieri
+- [ ] Există un backup în altă parte
+- [ ] Ai citit licențele
+
+## 10. Dacă ceva nu merge
+
+| Problemă | Ce faci |
+| --- | --- |
+| Clientul a plătit și nu are fișiere | **Payments**, **Customers waiting for you** |
+| Lipsește butonul de cumpărare | Beat-ul e demo, vândut, sau prețul diferă de butonul PayPal |
+| Email-ul nu ajunge | **Emails** îți spune motivul |
+| Magazinul nu pornește | Citește ultima linie din fereastra neagră. Dacă portul 3000 e ocupat, deschide `STOP-WEBSITE.bat` |
+| Vrei versiunea veche | Pașii sunt în [DEPLOYMENT.md](DEPLOYMENT.md), la „Go back to version 2” |

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { createDatabaseBackup, getDb, listDatabaseBackups, logAdminAudit, resolveBackupPath, restoreDatabaseBackup } from './db';
 import { requireAdmin } from './auth';
 import { PUBLIC_BEAT_SQL } from './beats';
-import { cancelPendingOrder, confirmPaymentByAdmin } from './paypal';
+import { cancelPendingOrder, confirmPaymentByAdmin, recordManualRefund } from './paypal';
 import { discountsAvailable, type DiscountRow } from './discounts';
 
 /** Test payments never count as revenue. */
@@ -182,6 +182,15 @@ export function adminInsightRoutes(): express.Router {
     }
     logAdminAudit(db, 'ORDER_CANCELLED_BY_ADMIN', 'order', req.params.orderNumber, {}, req.ip || '');
     res.json({ cancelled: true });
+  });
+
+  router.post('/orders/:orderNumber/record-refund', async (req, res, next) => {
+    try {
+      await recordManualRefund(req.params.orderNumber, Number(req.body?.refundedUsd));
+      res.json({ recorded: true });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post('/orders/:orderNumber/resolve-review', (req, res) => {

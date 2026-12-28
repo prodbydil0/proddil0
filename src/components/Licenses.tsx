@@ -26,6 +26,7 @@ function badge(license: LicenseConfig, basic: string, exclusive: string) {
 }
 
 export function LicenseComparison({ full = false }: { full?: boolean }) {
+  const Heading = full ? 'h2' : 'h3';
   const { site, licenses } = useStore();
   const rows = (full ? ROWS : ROWS.slice(0, SHORT)).filter(([key]) => licenses.some((l) => l.terms[key]));
   return (
@@ -34,7 +35,7 @@ export function LicenseComparison({ full = false }: { full?: boolean }) {
       <div className="lg:hidden grid gap-14">
         {licenses.map((l) => (
           <article key={l.slug}>
-            <h3 className="display text-[length:var(--step-2)]">{l.name}</h3>
+            <Heading className="display text-[length:var(--step-2)]">{l.name}</Heading>
             <p className="num text-2xl mt-2">{money(l.price_usd)} <span className="text-base opacity-70">USD</span></p>
             <p className="mt-1 font-medium">{badge(l, site.basic_badge_text, site.exclusive_badge_text)}</p>
             <Files license={l} />

@@ -33,6 +33,7 @@ interface PageMeta {
   noindex: boolean;
   /** The admin does not use the public store data. */
   isApp?: boolean;
+  home?: boolean;
   jsonLd: unknown[];
 }
 
@@ -64,6 +65,7 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
 
   if (clean === '/') {
     return page({
+      home: true,
       canonical: `${base}/`,
       jsonLd: [
         { '@context': 'https://schema.org', '@type': 'WebSite', name: brand, url: `${base}/` },
@@ -165,6 +167,10 @@ export function renderHtml(template: string, meta: PageMeta, nonce = ''): string
     `<meta name="twitter:card" content="summary_large_image" />`,
     // The page needs both answers before it can draw, so they start loading together with the scripts.
     ...(meta.isApp ? [] : ['/api/config', '/api/beats'].map((url) => `<link rel="preload" href="${url}" as="fetch" crossorigin="anonymous" />`)),
+    // The hero picture is the largest thing on the home page. Same sizes as in Hero.tsx, or it would load twice.
+    meta.home && !setting('hero_image_url', '')
+      ? `<link rel="preload" as="image" href="/art/emblem-1200.webp" imagesrcset="/art/emblem-600.webp 760w, /art/emblem-1200.webp 1400w" imagesizes="(min-width:1024px) 58vw, 90vw" fetchpriority="high" />`
+      : '',
     ...meta.jsonLd.map((d) => `<script type="application/ld+json">${JSON.stringify(d).replace(/</g, '\\u003c')}</script>`),
   ].filter(Boolean);
   // Paint the saved background immediately so a customised theme does not flash the default one.

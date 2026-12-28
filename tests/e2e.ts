@@ -99,7 +99,7 @@ await startServer();
 const browser = await playwright.chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
 
 async function open(url: string, viewport = { width: 1440, height: 900 }, options: Record<string, unknown> = {}) {
-  const context = await browser.newContext({ viewport, acceptDownloads: true, extraHTTPHeaders: {}, ...options });
+  const context = await browser.newContext({ viewport, acceptDownloads: true, deviceScaleFactor: Number(process.env.E2E_SCALE) || 1, ...options });
   await context.route('https://www.paypal.com/sdk/js**', (r: any) => r.fulfill({ contentType: 'text/javascript', body: SDK }));
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
@@ -407,8 +407,8 @@ try {
     const d = page.getByRole('dialog');
     await d.getByLabel('Title').fill('For Atlas Records');
     await d.getByLabel('Recipient (optional)').fill('Atlas Records');
-    await d.getByLabel('Add a track').selectOption({ index: 1 });
-    await d.getByLabel('Add a track').selectOption({ index: 1 });
+    await d.getByLabel('Add a track').selectOption({ label: seeded[1].title });
+    await d.getByLabel('Add a track').selectOption({ label: seeded[2].title });
     await d.getByLabel('Password (optional)').fill('open-sesame');
     await shot(page, '19-admin-vault-form');
     await button(d, 'Create vault').click();
@@ -542,6 +542,15 @@ try {
     await admin.getByText('Saved. The customer has been told.').waitFor();
     await page.reload({ waitUntil: 'networkidle' });
     await page.getByRole('heading', { name: 'Your files' }).waitFor();
+    await admin.goto(admin.url().replace('payments', 'orders'));
+    await admin.locator('main').getByText('Hosted Buyer').first().waitFor();
+    await admin.locator('main tr', { hasText: 'Hosted Buyer' }).getByRole('button').first().click();
+    await admin.getByLabel('Total refunded so far, USD').fill(price);
+    await button(admin, 'Record refund').click();
+    await admin.getByText('Refund recorded. The customer has been told.').waitFor();
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.strictEqual(await page.getByRole('link', { name: /^Download / }).count(), 0, 'files stay open after a full refund');
+    await shot(page, '21-refunded');
     await page.context().close();
     await admin.context().close();
   });
