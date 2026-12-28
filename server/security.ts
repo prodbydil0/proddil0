@@ -80,7 +80,7 @@ export function rateLimit(options: { name: string; windowMs: number; max: number
 export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), browsing-topics=()');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups'); // PayPal opens a popup
   if ((process.env.APP_URL || '').startsWith('https://')) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');

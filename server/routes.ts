@@ -98,15 +98,16 @@ const serviceUploadMiddleware = uploadToIncoming(150, (_field, ext) =>
 const adminImageUpload = uploadToIncoming(25, (_field, ext) => (['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ? null : 'Use a JPG, PNG or WebP image.'));
 const deliverableUpload = uploadToIncoming(1024, (_field, ext) => (['.wav', '.mp3', '.zip', '.pdf'].includes(ext) ? null : 'Use a WAV, MP3, ZIP or PDF file.'));
 
-/** What a buyer may see about their own order. Internal notes, snapshots and session data stay out. */
+/** What a buyer may see about their own order. Snapshots, review notes and session data stay out. */
 const ORDER_PUBLIC_FIELDS = [
   'order_number', 'item_type', 'beat_title', 'beat_slug', 'beat_bpm', 'beat_key', 'beat_cover_url', 'license_name', 'license_slug', 'service_slug', 'service_name',
   'customer_name', 'customer_email', 'subtotal_usd', 'discount_usd', 'discount_code', 'tax_usd', 'total_usd', 'refunded_usd', 'currency', 'payment_method', 'payment_status',
   'paypal_capture_id', 'paypal_hosted_button_id', 'customer_reported_tx', 'customer_reported_at', 'created_at', 'paid_at',
 ];
+/** admin_notes are the "Producer notes" that are also emailed to the customer, so they are meant to be read. */
 const PROJECT_PUBLIC_FIELDS = [
   'id', 'service_slug', 'status', 'artist_name', 'song_title', 'preferred_genre', 'artist_inspiration', 'reference_tracks', 'preferred_bpm', 'preferred_key', 'mood',
-  'creative_direction', 'additional_notes', 'completed_license_notes', 'created_at', 'updated_at',
+  'creative_direction', 'additional_notes', 'admin_notes', 'completed_license_notes', 'created_at', 'updated_at',
 ];
 
 /** Orders that entitle the buyer to files and documents. A partial refund does not take them away. */

@@ -673,6 +673,34 @@ const DEMO_SLUGS = new Set([
   'studer-reel-01',
 ]);
 
+/** Version 2 showed notes meant for the administrator on public pages. Only untouched texts are replaced. */
+const SERVICE_TEXT_FIXES: Array<[string, string]> = [
+  [
+    'Precision industrial vocal mixing and club-grade mastering tailored for dark trap, experimental hip-hop, and futuristic electronic vocals.',
+    'Vocal mixing and mastering for trap, rage and experimental hip-hop. Send your stems and a reference, get back a finished master.',
+  ],
+  [
+    'Configured per project schedule after stem verification (editable in Admin Settings)',
+    'Agreed with you once your files are checked.',
+  ],
+  [
+    'Includes structured revision rounds as specified by producer policy',
+    'Revision rounds are agreed when work starts.',
+  ],
+  [
+    'Bespoke instrumental crafted from the ground up to your tempo, key, mood, and sonic references — never recycled or previously leased.',
+    'An instrumental written for you from a blank session, to your tempo, key, mood and references. Never leased before.',
+  ],
+  [
+    'Project timeline confirmed upon intake review (editable in Admin Settings)',
+    'Agreed with you after your brief is reviewed.',
+  ],
+  [
+    'Includes arrangement & mix refinement rounds configured by producer',
+    'Arrangement and mix revisions are agreed when work starts.',
+  ],
+];
+
 /**
  * A storefront whose settings were never edited in the admin receives the new
  * default look. As soon as an administrator has saved settings once, their theme
@@ -699,6 +727,13 @@ function adoptNewDefaultsIfUntouched(db: Database.Database, defaults: Record<str
     const write = db.prepare(`INSERT OR REPLACE INTO site_settings (key, value_json, updated_at) VALUES (?, ?, ?)`);
     for (const [key, value] of Object.entries(defaults)) {
       if (!keepOwn.has(key) && !key.endsWith('_url')) write.run(key, JSON.stringify(value), now);
+    }
+    // Version 2 shipped a stock studio photo. An empty value shows the 3D emblem instead.
+    db.prepare(`UPDATE site_settings SET value_json = '""', updated_at = ? WHERE key = 'hero_image_url' AND value_json LIKE '"/src/assets/images/%'`).run(now);
+  }
+  for (const [before, after] of SERVICE_TEXT_FIXES) {
+    for (const column of ['description', 'turnaround_text', 'revisions_text']) {
+      db.prepare(`UPDATE service_configs SET ${column} = ? WHERE ${column} = ?`).run(after, before);
     }
   }
   db.prepare(`INSERT INTO site_settings (key, value_json, updated_at) VALUES ('defaults_version', '3', ?)`).run(now);
@@ -793,9 +828,9 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
       69.99,
       69.99,
       'QY6K8NED58S4J',
-      'Precision industrial vocal mixing and club-grade mastering tailored for dark trap, experimental hip-hop, and futuristic electronic vocals.',
-      'Configured per project schedule after stem verification (editable in Admin Settings)',
-      'Includes structured revision rounds as specified by producer policy',
+      'Vocal mixing and mastering for trap, rage and experimental hip-hop. Send your stems and a reference, get back a finished master.',
+      'Agreed with you once your files are checked.',
+      'Revision rounds are agreed when work starts.',
       '24-bit WAV vocal stems, instrumental WAV/MP3, ZIP stem archives, and reference tracks (up to 150 MB per file)',
       'Delivered via private download portal as stereo 24-bit WAV + 320kbps MP3 masters upon completion.',
       '100% of your vocal recording and song master remains yours; service fee covers engineering.',
@@ -813,9 +848,9 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
       399.0,
       399.0,
       '2Z9VQHNBSGEG8',
-      'Bespoke instrumental crafted from the ground up to your tempo, key, mood, and sonic references — never recycled or previously leased.',
-      'Project timeline confirmed upon intake review (editable in Admin Settings)',
-      'Includes arrangement & mix refinement rounds configured by producer',
+      'An instrumental written for you from a blank session, to your tempo, key, mood and references. Never leased before.',
+      'Agreed with you after your brief is reviewed.',
+      'Arrangement and mix revisions are agreed when work starts.',
       'Optional reference MP3/WAV links or audio uploads plus detailed creative direction brief',
       'Order confirmation issued immediately; final untagged MP3, WAV, trackout stems ZIP, and executed license agreement delivered after production completion.',
       'Custom Exclusive Lease rights (never resold to other artists); copyright scope defined explicitly in final license agreement.',
@@ -1000,7 +1035,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
 
     show_services_section: 'true',
     services_kicker: '',
-    services_headline: 'Work with prod.dil0',
+    services_headline: 'Mixing and custom beats',
     services_link_label: 'All service details',
     services_cta_label: 'Start a brief',
     services_page_kicker: '',

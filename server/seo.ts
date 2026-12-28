@@ -31,6 +31,8 @@ interface PageMeta {
   image: string;
   type: string;
   noindex: boolean;
+  /** The admin does not use the public store data. */
+  isApp?: boolean;
   jsonLd: unknown[];
 }
 
@@ -140,7 +142,7 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
   if (/^\/(orders(\/[^/]+)?|favorites|cart|studio-admin|admin|vault\/[^/]+)$/.test(clean)) {
     const isVault = clean.startsWith('/vault/');
     const names: Record<string, string> = { orders: 'Your order', favorites: 'Favorites', cart: 'Cart', 'studio-admin': 'Studio', admin: 'Studio', vault: 'Private listening' };
-    return page({ title: `${names[clean.split('/')[1]]} | ${brand}`, description: isVault ? 'Private link.' : description, noindex: true, canonical: null });
+    return page({ title: `${names[clean.split('/')[1]]} | ${brand}`, description: isVault ? 'Private link.' : description, noindex: true, canonical: null, isApp: /^\/(studio-)?admin$/.test(clean) });
   }
   return page({ status: 404, title: `Page not found | ${brand}`, noindex: true, canonical: null });
 }
@@ -161,6 +163,8 @@ export function renderHtml(template: string, meta: PageMeta, nonce = ''): string
     meta.canonical ? `<meta property="og:url" content="${escapeAttr(meta.canonical)}" />` : '',
     nonce ? `<meta name="csp-nonce" content="${nonce}" />` : '',
     `<meta name="twitter:card" content="summary_large_image" />`,
+    // The page needs both answers before it can draw, so they start loading together with the scripts.
+    ...(meta.isApp ? [] : ['/api/config', '/api/beats'].map((url) => `<link rel="preload" href="${url}" as="fetch" crossorigin="anonymous" />`)),
     ...meta.jsonLd.map((d) => `<script type="application/ld+json">${JSON.stringify(d).replace(/</g, '\\u003c')}</script>`),
   ].filter(Boolean);
   // Paint the saved background immediately so a customised theme does not flash the default one.

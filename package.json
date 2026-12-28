@@ -21,7 +21,6 @@
     "@fontsource-variable/plus-jakarta-sans": "^6.0.1",
     "@fontsource/anton": "^6.0.1",
     "@fontsource/cormorant-garamond": "^6.0.1",
-    "@fontsource/ibm-plex-mono": "^6.0.1",
     "@fontsource/syne": "^6.0.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

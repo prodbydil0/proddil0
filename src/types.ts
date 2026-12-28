@@ -50,6 +50,13 @@ export interface Beat {
   has_zip: boolean;
   is_reserved?: boolean;
   reservation_expires_at?: string | null;
+  play_count: number;
+  featured: boolean;
+  released_at: string;
+  release_at?: string | null;
+  purchasable: boolean;
+  unavailable_reason: string | null;
+  is_demo_track: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -126,7 +133,12 @@ export interface Order {
   total_usd: number;
   currency: string;
   payment_method: 'paypal' | 'demo_simulation';
-  payment_status: 'pending' | 'paid' | 'failed' | 'refunded' | 'cancelled';
+  payment_status: 'pending' | 'paid' | 'failed' | 'refunded' | 'partially_refunded' | 'review' | 'cancelled';
+  refunded_usd?: number;
+  discount_code?: string | null;
+  review_reason?: string | null;
+  customer_reported_tx?: string | null;
+  customer_reported_at?: string | null;
   paypal_order_id: string | null;
   paypal_capture_id: string | null;
   paypal_hosted_button_id: string | null;
@@ -359,6 +371,7 @@ export interface PublicSiteConfig {
   paypal_client_id: string;
   paypal_mode: string;
   paypal_orders_api_enabled: boolean;
+  discounts_enabled: boolean;
 }
 
 export interface VisitorLocation {
