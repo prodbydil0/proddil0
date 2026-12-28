@@ -49,7 +49,7 @@ async function test(name: string, fn: () => Promise<void>) {
 }
 
 try {
-  await test('Public config exposes 2 licenses, 2 services, the Obsidian default theme, and NO demo mode flag', async () => {
+  await test('Public config exposes 2 licenses, 2 services, the emerald default theme, and NO demo mode flag', async () => {
     const r = await fetch(`${baseUrl}/api/config`);
     assert.strictEqual(r.status, 200);
     const data = await r.json();
@@ -57,9 +57,9 @@ try {
     assert.strictEqual(data.services.length, 2);
     assert.strictEqual(data.site.demo_mode_enabled, undefined);
     // New stores start with version 3's theme. Forest Emerald & Rose stays selectable (see platform-tests.ts).
-    assert.strictEqual(data.site.bg_color, '#080808');
-    assert.strictEqual(data.site.accent_color, '#C8FF00');
-    assert.strictEqual(data.site.secondary_accent_color, '#B31220');
+    assert.strictEqual(data.site.bg_color, '#040D09');
+    assert.strictEqual(data.site.accent_color, '#10B981');
+    assert.strictEqual(data.site.secondary_accent_color, '#F472B6');
 
     const basic = data.licenses.find((l: { slug: string }) => l.slug === 'basic_lease');
     const excl = data.licenses.find((l: { slug: string }) => l.slug === 'exclusive_lease');

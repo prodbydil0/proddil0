@@ -6,7 +6,6 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    build: {chunkSizeWarningLimit: 700}, // three.js, loaded on desktop after the page is idle
     plugins: [
       react(),
       tailwindcss(),
@@ -18,7 +17,7 @@ export default defineConfig(() => {
           order: 'post',
           handler: (_html, {bundle}) =>
             Object.keys(bundle || {})
-              .filter((f) => /(anton-latin-400-normal|inter-latin-wght-normal)-[^/]*\.woff2$/.test(f))
+              .filter((f) => /(syne-latin-800-normal|plus-jakarta-sans-latin-wght-normal)-[^/]*\.woff2$/.test(f))
               .map((f) => ({tag: 'link', attrs: {rel: 'preload', href: `/${f}`, as: 'font', type: 'font/woff2', crossorigin: true}, injectTo: 'head' as const})),
         },
       },

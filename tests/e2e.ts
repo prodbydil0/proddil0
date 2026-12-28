@@ -143,22 +143,23 @@ try {
   await journey('01 Browse beats: the first beat is visible, playable and priced without scrolling far', async () => {
     const page = await open('/');
     assert.match(await text(page, 'h1'), /\w/);
-    assert.ok(await page.getByRole('region', { name: 'Featured beat' }).isVisible());
-    assert.strictEqual(await page.locator('#beats button[aria-label^="License "]').count(), seeded.length);
+    assert.ok(await page.getByRole('region', { name: /Featured/ }).isVisible());
+    assert.strictEqual(await page.locator('#catalog [data-beat]').count(), seeded.length);
+    assert.strictEqual(await page.locator('a[href*="admin"]').count(), 0, 'the store never links to the studio');
     await shot(page, '01-home');
     await page.context().close();
   });
 
   await journey('02 Search and filter, with the result kept in the address', async () => {
     const page = await open('/');
-    const rows = page.locator('#beats button[aria-label^="License "]');
+    const rows = page.locator('#catalog [data-beat]');
     await page.getByLabel('Search beats').fill(seeded[1].title);
-    await page.waitForFunction(() => document.querySelectorAll('#beats button[aria-label^="License "]').length === 1);
+    await page.waitForFunction(() => document.querySelectorAll('#catalog [data-beat]').length === 1);
     assert.match(page.url(), /[?&]q=/);
     await page.reload({ waitUntil: 'networkidle' });
     assert.strictEqual(await rows.count(), 1);
     await page.getByLabel('Search beats').fill('zzzz-nothing');
-    await page.waitForFunction(() => !document.querySelector('#beats button[aria-label^="License "]'));
+    await page.waitForFunction(() => !document.querySelector('#catalog [data-beat]'));
     await page.goto(`${BASE}/?genre=${encodeURIComponent(seeded[0].genre)}`, { waitUntil: 'networkidle' });
     assert.strictEqual(await rows.count(), seeded.filter((b) => b.genre === seeded[0].genre).length);
     await page.context().close();
@@ -166,7 +167,7 @@ try {
 
   await journey('03 Play, switch, and keep playing while moving between pages', async () => {
     const page = await open('/');
-    await button(page.locator('#beats'), `Play ${seeded[0].title}`).first().click();
+    await button(page.locator('#catalog'), `Play ${seeded[0].title}`).first().click();
     const player = page.getByRole('region', { name: 'Player' });
     await player.waitFor();
     await page.waitForFunction(() => Number(document.querySelector('section[aria-label="Player"] [role="slider"]')?.getAttribute('aria-valuenow')) > 0);
@@ -184,7 +185,7 @@ try {
 
   await journey('04 Seek with the keyboard and by clicking the waveform', async () => {
     const page = await open('/');
-    await button(page.locator('#beats'), `Play ${seeded[0].title}`).first().click();
+    await button(page.locator('#catalog'), `Play ${seeded[0].title}`).first().click();
     const slider = page.getByRole('region', { name: 'Player' }).getByRole('slider', { name: /Position/ });
     await page.waitForFunction(() => Number(document.querySelector('section[aria-label="Player"] [role="slider"]')?.getAttribute('aria-valuemax')) > 1);
     const max = Number(await slider.getAttribute('aria-valuemax'));
@@ -211,27 +212,52 @@ try {
 
   await journey('06 Favorites survive a reload', async () => {
     const page = await open('/');
-    await button(page.locator('#beats'), `Favorite ${seeded[1].title}`).first().click();
+    await button(page.locator('#catalog'), `Favorite ${seeded[1].title}`).first().click();
     await page.goto(`${BASE}/favorites`, { waitUntil: 'networkidle' });
     assert.ok((await text(page, 'main')).toLowerCase().includes(seeded[1].title.toLowerCase()));
     await shot(page, '06-favorites');
     await page.context().close();
   });
 
-  await journey('07 Choose a license, add it to the cart and come back to it', async () => {
+  await journey('07 Cart: add beats, switch a license, reload, use a promo code, remove one', async () => {
     const page = await open('/');
-    await button(page.locator('#beats'), new RegExp(`^License ${seeded[1].title}`)).first().click();
+    for (const b of seeded.slice(0, 2)) await button(page.locator('#catalog'), new RegExp(`^Add to cart: ${b.title}`)).click();
+    await button(page, /^Cart, 2 beats/).click();
     const d = page.getByRole('dialog');
-    await shot(page, '07-license-panel');
-    const panel = await d.innerText();
-    assert.ok(panel.includes('$49.99') && panel.includes('$299.99'));
-    await button(d, 'Add to cart').first().click();
-    await button(d, 'Close').click();
+    await d.getByRole('group', { name: `License for ${seeded[1].title}` }).getByRole('button', { name: 'Exclusive' }).click();
+    await d.getByText('$349.98').first().waitFor();
+    await shot(page, '07-cart-drawer');
+    await button(d, 'I have a promo code').click();
+    await d.getByLabel('Promo code').fill('NOTREAL');
+    await button(d, 'Apply').click();
+    await d.getByRole('alert').waitFor();
+    assert.strictEqual(await d.getByText('Discount').count(), 0, 'a wrong code changes nothing');
     await page.goto(`${BASE}/cart`, { waitUntil: 'networkidle' });
-    assert.ok((await text(page, 'main')).includes('$49.99'));
+    assert.ok((await text(page, 'main')).includes('$349.98'), 'the cart survives a reload');
+    await button(page, `Remove ${seeded[1].title}`).click();
+    assert.ok((await text(page, 'main')).includes('$49.99') && !(await text(page, 'main')).includes('$349.98'));
     await shot(page, '07-cart');
-    await button(page, 'Check out').click();
+    await button(page, /^Check out/).click();
     await page.getByRole('dialog').getByLabel('Email').waitFor();
+    await page.context().close();
+  });
+
+  await journey('Grid and list, track drawer with its own link, license panel', async () => {
+    const page = await open('/');
+    await button(page.getByRole('group', { name: 'Layout' }), 'List').click();
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.strictEqual(await button(page.getByRole('group', { name: 'Layout' }), 'List').getAttribute('aria-pressed'), 'true', 'the choice is remembered');
+    assert.strictEqual(await page.locator('#catalog [data-beat]').count(), seeded.length);
+    await button(page.locator('#catalog'), `Waveform and details of ${seeded[2].title}`).click();
+    await page.getByRole('dialog').getByRole('slider').waitFor();
+    assert.match(page.url(), new RegExp(`beat=${seeded[2].slug}`));
+    await page.goto(`${BASE}/?beat=${seeded[3].slug}`, { waitUntil: 'networkidle' });
+    assert.ok((await text(page, 'dialog')).toLowerCase().includes(seeded[3].title.toLowerCase()));
+    await shot(page, '07-track-drawer');
+    await page.keyboard.press('Escape');
+    await button(page.getByRole('region', { name: /Featured/ }), /^License /).first().click();
+    const panel = await page.getByRole('dialog').innerText();
+    assert.ok(panel.includes('$49.99') && panel.includes('$299.99'));
     await page.context().close();
   });
 
@@ -258,6 +284,38 @@ try {
     assert.strictEqual(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString(), '%PDF');
     assert.notStrictEqual((await fetch(`${BASE}/api/orders/${number}/license.pdf`)).status, 200, 'needs the token');
     await page.context().close();
+  });
+
+  await journey('Whole cart in one order: promo code, one payment, files and a license for every beat', async () => {
+    const studio = await signIn('discounts');
+    await studio.getByLabel('Code').fill('LATENIGHT');
+    await studio.getByLabel('Amount').fill('10');
+    await studio.getByLabel('Minimum subtotal, USD').fill('60');
+    await button(studio, 'Create').click();
+    await studio.getByText('Code created.').waitFor();
+    const page = await open('/');
+    for (const b of seeded.slice(2, 4)) await button(page.locator('#catalog'), new RegExp(`^Add to cart: ${b.title}`)).click();
+    await button(page, /^Cart, 2 beats/).click();
+    const d = page.getByRole('dialog');
+    await button(d, 'I have a promo code').click();
+    await d.getByLabel('Promo code').fill('latenight');
+    await button(d, 'Apply').click();
+    await d.getByText('$89.98').waitFor();
+    await shot(page, '08-cart-promo');
+    await button(d, 'Check out 2 beats').click();
+    await d.getByText('$89.98').waitFor();
+    await fillContact(page, 'cart@example.com');
+    await button(page, 'PayPal pay').click();
+    await page.getByRole('heading', { name: 'Your files' }).waitFor();
+    assert.strictEqual(await page.getByRole('link', { name: /^Download / }).count(), 6, 'MP3, WAV and ZIP for both beats');
+    for (const b of seeded.slice(2, 4)) {
+      const pdf = await fetch(BASE + (await page.getByRole('link', { name: `License agreement for ${b.title}` }).getAttribute('href')));
+      assert.strictEqual(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString(), '%PDF');
+    }
+    await shot(page, '11-order-cart', true);
+    assert.ok(await button(page, /^Cart, 0/).isVisible(), 'bought beats leave the cart');
+    await page.context().close();
+    await studio.context().close();
   });
 
   await journey('09 Cancelled payment: nothing charged, order stays open, second try works', async () => {
@@ -336,7 +394,7 @@ try {
     for (const [from, to] of names) fs.copyFileSync(path.join(src, from), path.join(files, to));
     // From another beat: the store refuses a "preview" that is the untagged master itself.
     fs.copyFileSync(path.join(ROOT, 'storage/beats', seeded[3].slug, `${seeded[3].slug}_untagged.mp3`), path.join(files, 'Cold Harbor.mp3'));
-    fs.copyFileSync('public/art/emblem-600.webp', path.join(files, 'Cold Harbor.webp'));
+    fs.copyFileSync('public/photos/drums-600.webp', path.join(files, 'Cold Harbor.webp'));
     const all = fs.readdirSync(files).map((f) => path.join(files, f));
 
     const page = await signIn('beats');
@@ -382,9 +440,9 @@ try {
     const preview = page.frameLocator('iframe[title="Store preview"]');
     await preview.locator('h1').waitFor();
     await shot(page, '18-admin-design');
-    await button(page, /Forest Emerald/).click();
+    await button(page, /Obsidian & Emerald/).click();
     await page.locator('summary', { hasText: 'First screen' }).click();
-    await page.getByLabel('Headline').first().fill('Made after midnight.');
+    await page.getByLabel('Headline', { exact: true }).first().fill('Made after midnight.');
     await preview.getByRole('heading', { name: 'Made after midnight.' }).waitFor();
     assert.ok(!(await (await fetch(`${BASE}/api/config`)).text()).includes('Made after midnight'), 'not public before publishing');
     await button(page, 'Preview on phone').click();
@@ -392,9 +450,9 @@ try {
     await button(page, /^Publish/).click();
     await page.getByText('Visitors see the new design now').waitFor();
     const store = await open('/');
-    assert.match(await text(store, 'h1'), /made after midnight/i);
-    await shot(store, '18-store-forest');
-    await button(page, /Electric Lime/).click();
+    assert.match((await text(store, 'h1')).replace(/\s+/g, ' '), /made after midnight/i);
+    await shot(store, '18-store-obsidian');
+    await button(page, /Forest Emerald/).click();
     await button(page, /^Publish/).click();
     await page.waitForTimeout(600);
     await store.context().close();
@@ -456,9 +514,41 @@ try {
   });
 
   group = 'studio';
+  await journey('Visitors: a visit from another country appears on the globe, on the lists and in the totals', async () => {
+    const visit = (id: string, headers: Record<string, string>, pagePath = '/licenses') => fetch(`${BASE}/api/analytics/visit`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ sessionId: id, pagePath, deviceType: 'mobile' }) });
+    const page = await signIn('visitors');
+    await page.getByRole('heading', { name: 'Countries' }).waitFor();
+    await visit('e2e_visitor_atlanta', { 'cf-ipcountry': 'US', 'cf-ipcity': 'Atlanta', 'cf-iplatitude': '33.749', 'cf-iplongitude': '-84.388' });
+    await visit('e2e_visitor_brazil', { 'cf-ipcountry': 'BR' });
+    await visit('e2e_visitor_long', { 'cf-ipcountry': 'GB', 'cf-ipcity': 'Llanfairpwllgwyngyllgogerychwyrndrobwllllantysiliogogogoch', 'cf-iplatitude': '53.22', 'cf-iplongitude': '-4.2' }, '/beat/a-very-long-beat-name-that-keeps-going-for-a-while');
+    // No reload: the page has to notice by itself.
+    await page.getByRole('row', { name: /Atlanta/ }).waitFor({ timeout: 14000 });
+    const atlanta = button(page, /^Atlanta, United States, 1 visitor, 1 online now/);
+    await page.locator('section', { hasText: 'Online now' }).getByRole('button', { name: /^Atlanta, United States/ }).first().click();
+    await atlanta.waitFor({ state: 'visible' });
+    await page.waitForTimeout(1000);
+    const pin = await page.locator('.pin[data-open]').boundingBox();
+    const map = await page.locator('canvas').boundingBox();
+    assert.ok(Math.abs(pin.x + pin.width / 2 - (map.x + map.width / 2)) < 25, 'the globe turned to the visitor');
+    await shot(page, 'visitors-globe');
+    await page.locator('section', { hasText: 'Countries' }).getByRole('button', { name: /^Brazil/ }).first().click();
+    await page.getByText('Only the country is known').first().waitFor();
+    await button(page, 'Show a flat map').click();
+    await page.waitForTimeout(300);
+    assert.strictEqual(await page.locator('.pin:visible').count(), 3, 'every known place is on the flat map');
+    await shot(page, 'visitors-map');
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      const [list, stats] = await Promise.all([page.locator('section', { hasText: 'Online now' }).first().boundingBox(), page.locator('main h1').boundingBox()]);
+      assert.ok(list!.x + list!.width <= width && list!.x >= stats!.x - 1, `long places and addresses stay inside the page at ${width}`);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `visitors overflow at ${width}`);
+    }
+    await page.context().close();
+  });
+
   await journey('Every admin section loads, on a desktop and on a phone, without sideways scrolling', async () => {
     const page = await signIn('overview');
-    const sections = ['overview', 'beats', 'vaults', 'orders', 'projects', 'customers', 'discounts', 'payments', 'emails', 'design', 'prices', 'visitors', 'settings', 'backups'];
+    const sections = ['overview', 'launch', 'beats', 'vaults', 'orders', 'projects', 'customers', 'discounts', 'payments', 'emails', 'design', 'prices', 'visitors', 'settings', 'backups'];
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       for (const tab of sections) {
@@ -503,7 +593,7 @@ try {
     const page = await open('/');
     await page.keyboard.press('Tab');
     assert.match(await page.evaluate(() => document.activeElement?.textContent || ''), /skip/i);
-    const license = page.locator('#beats button[aria-label^="License "]').first();
+    const license = page.locator('#catalog button[aria-label^="Waveform and details"]').first();
     await license.focus();
     await page.keyboard.press('Enter');
     await page.getByRole('dialog').waitFor();
@@ -511,7 +601,7 @@ try {
     assert.ok(await page.evaluate(() => document.activeElement === document.body || Boolean(document.activeElement?.closest('dialog'))), 'focus stays inside');
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'detached' });
-    assert.match(await page.evaluate(() => document.activeElement?.getAttribute('aria-label') || ''), /^License /);
+    assert.match(await page.evaluate(() => document.activeElement?.getAttribute('aria-label') || ''), /^Waveform and details/);
     await page.context().close();
   });
 

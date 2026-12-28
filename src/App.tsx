@@ -8,6 +8,7 @@ import { closeCheckout } from './lib/checkout';
 import { Header } from './components/Header';
 import { Footer } from './components/Footer';
 import { PlayerBar } from './components/PlayerBar';
+import { TrackDrawer } from './components/TrackDrawer';
 import { Home } from './pages/Home';
 import { Message } from './pages/Message';
 
@@ -85,7 +86,7 @@ function Store({ path }: { path: string }) {
   useEffect(() => {
     if (!data) return;
     const brand = data.site.brand_name;
-    const titles: Record<string, string> = { '/licenses': 'Beat licenses', '/services': 'Mixing, mastering and custom beats', '/orders': 'Find your order', '/favorites': 'Favorites', '/cart': 'Cart' };
+    const titles: Record<string, string> = { '/licenses': 'Beat licenses', '/licensing': 'Beat licenses', '/services': 'Mixing, mastering and custom beats', '/orders': 'Find your order', '/favorites': 'Favorites', '/cart': 'Cart' };
     document.title = path === '/' ? `${brand} | ${data.site.tagline}` : `${beat ? `${beat.title}, ${beat.bpm} BPM ${beat.musical_key}` : isVault ? 'Private' : path.startsWith('/orders/') ? 'Your order' : titles[path] || 'Not found'} | ${brand}`;
   }, [path, beat?.id, Boolean(data)]);
 
@@ -93,9 +94,14 @@ function Store({ path }: { path: string }) {
     closeCheckout();
     if (isVault || window.parent !== window) return; // private rooms and admin previews are not store traffic
     const width = window.innerWidth;
-    void api('/api/analytics/visit', {
-      body: { sessionId: visitorId(), pagePath: path.startsWith('/orders') ? '/orders' : path, referrer: document.referrer, deviceType: width < 768 ? 'mobile' : width < 1024 ? 'tablet' : 'desktop' },
-    }).catch(() => undefined);
+    const report = (heartbeat: boolean) =>
+      void api('/api/analytics/visit', {
+        body: { sessionId: visitorId(), pagePath: path.startsWith('/orders') ? '/orders' : path, referrer: document.referrer.slice(0, 300), deviceType: width < 768 ? 'mobile' : width < 1024 ? 'tablet' : 'desktop', heartbeat },
+      }).catch(() => undefined);
+    report(false);
+    // Someone who listens for ten minutes on one page is still here.
+    const beat = window.setInterval(() => document.visibilityState === 'visible' && report(true), 120_000);
+    return () => window.clearInterval(beat);
   }, [path]);
 
   if (!data) {
@@ -131,6 +137,7 @@ function Store({ path }: { path: string }) {
       </main>
       <Footer />
       <PlayerBar />
+      <TrackDrawer />
       <Suspense fallback={null}><PurchasePanel /></Suspense>
     </StoreContext.Provider>
   );
@@ -139,7 +146,7 @@ function Store({ path }: { path: string }) {
 function Page({ path }: { path: string }) {
   if (path === '/') return <Home />;
   if (path.startsWith('/beat/')) return <BeatPage slug={decodeURIComponent(path.slice(6))} />;
-  if (path === '/licenses') return <LicensesPage />;
+  if (path === '/licenses' || path === '/licensing') return <LicensesPage />;
   if (path === '/services') return <ServicesPage />;
   if (path === '/orders' || path.startsWith('/orders/')) return <OrdersPage />;
   if (path === '/favorites') return <FavoritesPage />;

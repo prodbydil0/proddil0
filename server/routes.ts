@@ -41,6 +41,7 @@ import { adminInsightRoutes, recordPlay } from './insights';
 import { discountsAvailable, resolveDiscount, type DiscountTarget } from './discounts';
 import { beatItemsOf, currentDownloads, downloadUrls, issueDownloads } from './orderItems';
 import { buildLaunchCheck } from './launch';
+import { buildVisitorReport } from './visitors';
 import { contentMatchesExtension, processUploadedImage } from './media';
 import { getSetupCode, isLoopbackRequest, rateLimit } from './security';
 
@@ -168,7 +169,7 @@ export function createApiRouter(): express.Router {
         ...settings,
         brand_name: settings.brand_name || 'prod.dil0',
         tagline: settings.tagline || 'Independent Music Production & Licensing',
-        hero_headline: settings.hero_headline || 'Heavy beats. Clear licenses.',
+        hero_headline: settings.hero_headline || 'Futuristic Underground',
         hero_subheadline: settings.hero_subheadline || '',
         hero_image_url: settings.hero_image_url || '',
         support_email: getEmailConfig().supportEmail,
@@ -196,6 +197,8 @@ export function createApiRouter(): express.Router {
     pagePath: z.string().min(1).max(200).optional(),
     referrer: z.string().max(300).optional(),
     deviceType: z.enum(['mobile', 'tablet', 'desktop']).optional(),
+    /** The tab is still open. Keeps the visitor online without counting another page view. */
+    heartbeat: z.boolean().optional(),
   });
 
   router.post('/analytics/visit', beaconLimit, async (req, res) => {
@@ -255,7 +258,7 @@ export function createApiRouter(): express.Router {
         );
       } else {
         const elapsedMs = Date.now() - new Date(existing.last_seen_at).getTime();
-        const shouldIncrement = existing.page_path !== safePath || elapsedMs > 30_000;
+        const shouldIncrement = !parsed.data.heartbeat && (existing.page_path !== safePath || elapsedMs > 30_000);
         const keepOldGeo = geo.country_code === 'XX' && existing.country_code !== 'XX';
         const nextLat = keepOldGeo ? existing.latitude : (geo.latitude ?? existing.latitude);
         const nextLng = keepOldGeo ? existing.longitude : (geo.longitude ?? existing.longitude);
@@ -1449,7 +1452,7 @@ export function createApiRouter(): express.Router {
         value.length > 4000
           ? 'is too long'
           : key.endsWith('_color') && !/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value)
-            ? 'must be a hex color such as #C8FF00'
+            ? 'must be a hex color such as #10B981'
             : choices[key] && !choices[key].includes(value)
               ? 'has an unknown value'
               : key === 'hero_image_url' && value && !/^(\/|https:\/\/)/.test(value)
@@ -1495,7 +1498,6 @@ export function createApiRouter(): express.Router {
       'hero_stat_2_sub',
       'hero_stat_3_title',
       'hero_stat_3_sub',
-      'show_hero_3d',
       'show_about_section',
       'about_headline',
       'about_text',
@@ -1555,111 +1557,8 @@ export function createApiRouter(): express.Router {
 
   // Live Site Visitors Analytics (Shopify-style Earth globe data)
   router.get('/admin/visitors', requireAdmin, (req, res) => {
-    const db = getDb();
-    const rawRange = String(req.query.range || 'all');
-    const range: '24h' | '7d' | '30d' | 'all' =
-      rawRange === '24h' || rawRange === '7d' || rawRange === '30d' ? rawRange : 'all';
-
-    let cutoffIso = '';
-    if (range === '24h') cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    if (range === '7d') cutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    if (range === '30d') cutoffIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-
-    const rows = (cutoffIso
-      ? db
-          .prepare(
-            `SELECT session_id, country_code, country_name, city, region, latitude, longitude, page_path, device_type, visit_count, first_seen_at, last_seen_at
-             FROM site_visitors
-             WHERE last_seen_at >= ?
-             ORDER BY last_seen_at DESC
-             LIMIT 500`,
-          )
-          .all(cutoffIso)
-      : db
-          .prepare(
-            `SELECT session_id, country_code, country_name, city, region, latitude, longitude, page_path, device_type, visit_count, first_seen_at, last_seen_at
-             FROM site_visitors
-             ORDER BY last_seen_at DESC
-             LIMIT 500`,
-          )
-          .all()) as Array<{
-      session_id: string;
-      country_code: string;
-      country_name: string;
-      city: string;
-      region: string;
-      latitude: number | null;
-      longitude: number | null;
-      page_path: string;
-      device_type: 'mobile' | 'tablet' | 'desktop';
-      visit_count: number;
-      first_seen_at: string;
-      last_seen_at: string;
-    }>;
-
-    const activeCutoffMs = Date.now() - 5 * 60 * 1000;
-    const countryMap = new Map<
-      string,
-      { country_code: string; country_name: string; visitors: number; active_now: number; page_views: number }
-    >();
-
-    let activeNow = 0;
-    let totalPageViews = 0;
-
-    const visitors = rows.map((r) => {
-      const isActive = new Date(r.last_seen_at).getTime() >= activeCutoffMs;
-      if (isActive) activeNow += 1;
-      const views = Number(r.visit_count || 1);
-      totalPageViews += views;
-
-      const cKey = r.country_code || 'XX';
-      const existing = countryMap.get(cKey) || {
-        country_code: cKey,
-        country_name: r.country_name || 'Unknown',
-        visitors: 0,
-        active_now: 0,
-        page_views: 0,
-      };
-      existing.visitors += 1;
-      if (isActive) existing.active_now += 1;
-      existing.page_views += views;
-      countryMap.set(cKey, existing);
-
-      const idHash = crypto.createHash('sha256').update(r.session_id).digest('hex').slice(0, 8);
-      return {
-        id: idHash,
-        country_code: cKey,
-        country_name: r.country_name || 'Unknown',
-        city: r.city || '',
-        region: r.region || '',
-        latitude: typeof r.latitude === 'number' && Number.isFinite(r.latitude) ? r.latitude : null,
-        longitude: typeof r.longitude === 'number' && Number.isFinite(r.longitude) ? r.longitude : null,
-        page_path: r.page_path || '/',
-        device_type: r.device_type || 'desktop',
-        visit_count: views,
-        first_seen_at: r.first_seen_at,
-        last_seen_at: r.last_seen_at,
-        is_active: isActive,
-      };
-    });
-
-    const countries = Array.from(countryMap.values()).sort(
-      (a, b) => b.active_now - a.active_now || b.visitors - a.visitors,
-    );
-    const mapPoints = visitors.filter((v) => v.latitude !== null && v.longitude !== null && (v.latitude !== 0 || v.longitude !== 0));
-
-    res.json({
-      range,
-      summary: {
-        activeNow,
-        totalVisitors: visitors.length,
-        totalPageViews,
-        countriesCount: countries.filter((c) => c.country_code !== 'XX').length,
-      },
-      countries,
-      visitors: visitors.slice(0, 150),
-      mapPoints,
-    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildVisitorReport(String(req.query.range || 'all')));
   });
 
   router.delete('/admin/visitors', requireAdmin, (req, res) => {

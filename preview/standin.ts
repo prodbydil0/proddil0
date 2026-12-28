@@ -6,11 +6,28 @@ const NO_SALE = 'This is a preview, so nothing can be bought here. On your own s
 const NO_SAVE = 'This is a preview, so changes are not saved.';
 type Answer = [number, unknown];
 
+// The sample visits move along with the clock, so "online now" stays recent.
+type Stamped = { last_seen_at: string };
+const visits = data.admin['/visitors'] as { generatedAt: string; visitors: Stamped[]; mapPoints: Stamped[] } | undefined;
+if (visits) {
+  const passed = Date.now() - Date.parse(visits.generatedAt);
+  for (const v of [...visits.visitors, ...visits.mapPoints]) v.last_seen_at = new Date(Date.parse(v.last_seen_at) + passed).toISOString();
+}
+
 function answer(method: string, url: string, body: Record<string, unknown>): Answer {
   const p = url.split('?')[0].replace(/^\/api/, '');
   if (p === '/config') return [200, data.config];
   if (p === '/beats') return [200, data.beats];
-  if (p.startsWith('/analytics/') || p.endsWith('/played')) return [200, {}];
+  if (p.startsWith('/analytics/') || /\/played?$/.test(p)) return [200, {}];
+  if (p === '/checkout/discount') {
+    // Same sums as server/discounts.ts, for the one sample code.
+    const lines = (body.items as Array<{ licenseSlug: string }> | undefined)?.map((i) => i.licenseSlug) || [String(body.target)];
+    const subtotalUsd = lines.reduce((sum, slug) => sum + [...data.config.licenses, ...data.config.services].find((x) => x.slug === slug)!.price_usd, 0);
+    if (String(body.code).trim().toUpperCase() !== 'LATENIGHT') return [400, { error: 'This code does not exist. The sample code is LATENIGHT.' }];
+    if (subtotalUsd < 60) return [400, { error: 'This code needs a subtotal of $60.00 or more.' }];
+    const discountUsd = Math.round(subtotalUsd * 10) / 100;
+    return [200, { code: 'LATENIGHT', subtotalUsd, discountUsd, totalUsd: subtotalUsd - discountUsd }];
+  }
   if (p === '/orders/lookup') {
     const number = data.order.order.order_number;
     return body.token || String(body.orderNumber).trim().toUpperCase() === number ? [200, data.order] : [404, { error: `This preview knows one order: ${number}, with any email address.` }];
@@ -47,7 +64,7 @@ class PreviewRequest {
   }
 }
 window.XMLHttpRequest = PreviewRequest as unknown as typeof XMLHttpRequest;
-try { sessionStorage.setItem('dil0.admin', 'preview'); } catch { /* the sign-in form accepts anything */ }
+if (__STUDIO__) try { sessionStorage.setItem('dil0.admin', 'preview'); } catch { /* the sign-in form accepts anything */ }
 
 // Seeking needs a server that can send parts of a file. A copy in memory always can.
 const copies = new Map<string, string>();

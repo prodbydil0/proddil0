@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useLayoutEffect } from 'react';
 import { Play, Pause, Loader, Heart, Share2, X } from 'lucide-react';
 import { onLinkClick } from '../lib/router';
 import { coverSources } from '../lib/format';
@@ -50,18 +50,24 @@ export function Cover({ url, title, className = '', sizes = '64px', eager = fals
   );
 }
 
-export function PlayButton({ track, queue, size = 'md', className = '' }: { track: Track; queue?: Track[]; size?: 'md' | 'lg'; className?: string }) {
+/** Four bars that move while something plays. Decoration only. */
+export function Equalizer({ on, className = '' }: { on: boolean; className?: string }) {
+  return <span className={`eq flex-none ${className}`} data-on={on} aria-hidden="true"><i /><i /><i /><i /></span>;
+}
+
+export function PlayButton({ track, queue, size = 'md', className = '' }: { track: Track; queue?: Track[]; size?: 'md' | 'cover' | 'lg'; className?: string }) {
   const active = usePlayer((s) => s.track?.id === track.id);
   const playing = usePlayer((s) => s.playing && s.track?.id === track.id);
   const buffering = usePlayer((s) => s.buffering && s.track?.id === track.id);
-  const px = size === 'lg' ? 26 : 18;
+  const px = size === 'lg' ? 26 : size === 'cover' ? 22 : 17;
   return (
     <button
       type="button"
       onClick={() => toggleTrack(track, queue)}
       aria-label={`${playing ? 'Pause' : 'Play'} ${track.title}`}
-      className={`inline-grid place-items-center flex-none rounded-full transition-colors ${size === 'lg' ? 'w-16 h-16' : 'w-11 h-11'} ${
-        active ? 'bg-accent text-on-accent' : 'bg-ink text-bg hover:bg-accent hover:text-on-accent'
+      data-on={playing}
+      className={`play inline-grid place-items-center flex-none rounded-full ${size === 'lg' ? 'w-16 h-16' : size === 'cover' ? 'w-14 h-14 sm:w-16 sm:h-16' : 'w-11 h-11'} ${
+        active || size === 'lg' ? 'bg-accent text-on-accent' : size === 'cover' ? 'bg-bg/80 text-ink hover:bg-accent hover:text-on-accent' : 'border border-control text-ink hover:border-accent hover:bg-accent hover:text-on-accent'
       } ${className}`}
     >
       {buffering ? <Loader size={px} className="spin" /> : playing ? <Pause size={px} fill="currentColor" strokeWidth={0} /> : <Play size={px} fill="currentColor" strokeWidth={0} className="ml-[2px]" />}
@@ -73,7 +79,7 @@ export function FavoriteButton({ id, title, className = '' }: { id: string; titl
   const on = favorites.use().includes(id);
   return (
     <button type="button" className={`icon-btn ${className}`} aria-pressed={on} aria-label={`Favorite ${title}`} onClick={() => toggleFavorite(id)}>
-      <Heart size={19} fill={on ? 'currentColor' : 'none'} strokeWidth={1.75} />
+      <Heart key={String(on)} size={19} fill={on ? 'currentColor' : 'none'} strokeWidth={1.75} className={on ? 'text-accent-2 animate-[pop_.35s_var(--ease)]' : ''} />
     </button>
   );
 }
@@ -111,7 +117,8 @@ export function ShareButton({ path, title, label, className = '' }: { path: stri
 export function Sheet({ open, onClose, title, children, side = 'right', wide = false, player = false }: { open: boolean; onClose: () => void; title: string; children: React.ReactNode; side?: 'right' | 'full'; wide?: boolean; player?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   const heading = useId();
-  useEffect(() => {
+  // A layout effect, so focus is back on the opener in the same step that removes the dialog.
+  useLayoutEffect(() => {
     const d = ref.current;
     if (!d) return;
     const opener = document.activeElement as HTMLElement | null;
@@ -145,7 +152,7 @@ export function Sheet({ open, onClose, title, children, side = 'right', wide = f
         }`}
       >
         <div className="flex items-center justify-between gap-4 h-16 px-5 sm:px-8 border-b border-line flex-none pt-[env(safe-area-inset-top)] box-content">
-          <h2 id={heading} className="font-semibold text-[1.0625rem] truncate">{title}</h2>
+          <h2 id={heading} className="title text-[1.0625rem] truncate">{title}</h2>
           <button type="button" className="icon-btn -mr-2.5" onClick={onClose} aria-label="Close">
             <X size={22} strokeWidth={1.75} />
           </button>
@@ -164,7 +171,7 @@ export function Field({ label, hint, error, children }: { label: string; hint?: 
       <label htmlFor={id} className="field-label">{label}</label>
       {React.cloneElement(children, { id, 'aria-describedby': described, 'aria-invalid': error ? true : undefined })}
       {hint && <p id={`${id}-h`} className="mt-1.5 text-sm text-muted">{hint}</p>}
-      {error && <p id={`${id}-e`} className="mt-1.5 text-sm text-danger">{error}</p>}
+      {error && <p id={`${id}-e`} role="alert" className="mt-1.5 text-sm text-danger">{error}</p>}
     </div>
   );
 }

@@ -81,7 +81,7 @@ export function useAdmin() {
 export function PageHead({ title, note, children }: { title: string; note?: string; children?: React.ReactNode }) {
   return (
     <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4 mb-8">
-      <div><h1 className="text-[1.75rem] font-semibold tracking-[-0.02em] leading-tight">{title}</h1>{note && <p className="mt-1.5 text-muted prose-measure">{note}</p>}</div>
+      <div><h1 className="title text-[1.75rem] leading-tight">{title}</h1>{note && <p className="mt-1.5 text-muted prose-measure">{note}</p>}</div>
       {children && <div className="flex flex-wrap items-center gap-2.5">{children}</div>}
     </header>
   );
@@ -89,26 +89,55 @@ export function PageHead({ title, note, children }: { title: string; note?: stri
 
 export const Section = ({ title, note, children, action }: { title: string; note?: string; children: React.ReactNode; action?: React.ReactNode }) => (
   <section className="mt-10">
-    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 mb-3"><h2 className="font-semibold text-lg">{title}</h2>{action}</div>
+    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 mb-3"><h2 className="title text-[1.0625rem]">{title}</h2>{action}</div>
     {note && <p className="-mt-1.5 mb-4 text-muted prose-measure">{note}</p>}
     {children}
   </section>
 );
 
+/** Headline numbers. The fourth value marks one that is live. */
+export function Stats({ rows }: { rows: Array<[string, string, string?, boolean?]> }) {
+  return (
+    <dl className={`grid grid-cols-2 gap-3 ${rows.length > 4 ? 'md:grid-cols-3 xl:grid-cols-6' : 'lg:grid-cols-4'}`}>
+      {rows.map(([label, value, note, live]) => (
+        <div key={label} className="card p-4 lg:p-5">
+          <dt className="text-sm text-muted flex items-center gap-2">{live && <i className="live-dot" />}{label}</dt>
+          <dd className="mt-2"><span className="num block text-[1.5rem] leading-tight">{value}</span>{note && <span className="block text-sm text-muted mt-1">{note}</span>}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function Choice({ label, value, onChange, options }: { label: string; value: string; onChange: (v: string) => void; options: ReadonlyArray<readonly [string, string]> }) {
+  return (
+    <div role="group" aria-label={label} className="flex border border-control rounded-theme p-1 gap-0.5">
+      {options.map(([id, text]) => <button key={id} type="button" aria-pressed={value === id} onClick={() => onChange(id)} className="px-3 min-h-10 rounded-[calc(var(--radius)-3px)] text-[0.9375rem] text-muted transition-colors hover:text-ink aria-pressed:bg-accent aria-pressed:text-on-accent aria-pressed:font-medium">{text}</button>)}
+    </div>
+  );
+}
+
+export const placeName = (v: { city: string; country_name: string }) => [v.city, v.country_name].filter((x) => x && x !== 'Unknown').join(', ') || 'Unknown place';
+export function ago(iso: string): string {
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  const say = (n: number, unit: string) => `${Math.floor(n)} ${unit}${Math.floor(n) === 1 ? '' : 's'} ago`;
+  return s < 60 ? 'just now' : s < 3600 ? say(s / 60, 'minute') : s < 86_400 ? say(s / 3600, 'hour') : say(s / 86_400, 'day');
+}
+
 export function Table({ head, children, empty, count, className = '' }: { className?: string; head: string[]; children: React.ReactNode; empty: string; count: number }) {
-  if (!count) return <p className="border-y border-line py-10 text-muted">{empty}</p>;
+  if (!count) return <p className="card px-5 py-9 text-muted">{empty}</p>;
   return (
     <div className={`relative overflow-x-auto border-y border-line ${className}`} tabIndex={0} role="region" aria-label={`Table: ${head.filter(Boolean).join(', ')}`}>
       <table className="w-full text-left text-[0.9375rem]">
         <thead><tr className="text-muted text-sm">{head.map((h, i) => <th key={i} scope="col" className="font-medium py-2.5 pr-5 whitespace-nowrap">{h || <span className="visually-hidden">Actions</span>}</th>)}</tr></thead>
-        <tbody className="[&>tr]:border-t [&>tr]:border-line [&_td]:py-3 [&_td]:pr-5 [&_td]:align-middle">{children}</tbody>
+        <tbody className="[&>tr]:border-t [&>tr]:border-line [&>tr]:transition-colors [&>tr:hover]:bg-surface [&_td]:py-3 [&_td]:pr-5 [&_td]:align-middle">{children}</tbody>
       </table>
     </div>
   );
 }
 
 const TONES: Record<string, string> = {
-  good: 'border-ink text-ink', wait: 'border-control text-muted', bad: 'border-danger text-danger', accent: 'border-accent text-accent',
+  good: 'border-accent/50 bg-accent/10 text-accent', wait: 'border-control text-muted', bad: 'border-danger/60 text-danger', accent: 'border-accent text-accent',
 };
 export const Tag = ({ tone = 'wait', children }: { tone?: keyof typeof TONES | string; children: React.ReactNode }) => (
   <span className={`inline-block whitespace-nowrap rounded-theme border px-2 py-0.5 text-sm ${TONES[tone] || TONES.wait}`}>{children}</span>

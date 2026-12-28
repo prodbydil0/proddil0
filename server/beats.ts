@@ -347,7 +347,7 @@ export function adminBeatRoutes(): express.Router {
           id,
           slug,
           duration: Math.round(stored.analysis?.durationSec || 0),
-          cover: stored.cover || '/art/default-1200.webp',
+          cover: stored.cover || '/photos/drums-1200.webp',
           preview: stored.preview || '',
           mp3: stored.mp3 || '',
           wav: stored.wav || '',

@@ -2,7 +2,7 @@
 
 The store of prod.dil0: beats with real waveforms, two licenses, mixing and custom beats, PayPal checkout, private file delivery, private vaults for artists and labels, and a studio admin.
 
-React 19, TypeScript, Vite, Tailwind CSS, Express, SQLite (better-sqlite3), Three.js. One Node process serves everything.
+React 19, TypeScript, Vite, Tailwind CSS, Express, SQLite (better-sqlite3). Animations are CSS. One Node process serves everything.
 
 ![Home page](docs/screenshots/home-desktop.png)
 
@@ -28,20 +28,24 @@ A new store starts with six demo beats so there is something to look at. Their a
 | `npm run build` | Builds the site into `dist/` |
 | `npm start` | Production server, after a build |
 | `npm run lint` | Type check |
-| `npm test` | 36 server tests: payments, licenses, vaults, uploads, upgrade from version 2 |
+| `npm test` | 40 server tests: payments, carts, promo codes, licenses, visitors, vaults, uploads, upgrade from version 2 |
 | `npm run test:e2e` | Browser tests, after a build. Needs Playwright |
 | `npm run test:all` | All of the above |
-| `npm run build:preview` | A clickable copy without a server, in `preview-dist/`. See [preview](preview/README.md) |
+| `npm run build:preview` | Two clickable copies without a server, one of the store and one of the studio, in `preview-dist/`. See [preview](preview/README.md) |
 | `npm run backup` | Database, audio, customer files and artwork in one ZIP |
 
 Tests use temporary folders and a local stand-in for PayPal. They never touch your data or real money.
 
 ## Before you go live
 
-1. Follow [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The server needs a disk that survives restarts.
+1. Follow [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). `render.yaml` sets up Render for you. The server needs a disk that survives restarts.
 2. Set `PAYPAL_CLIENT_SECRET` and `PAYPAL_WEBHOOK_ID`. Without them the store works with your Hosted Buttons, and you confirm every payment by hand in the admin.
 3. Set `RESEND_API_KEY` or `BREVO_API_KEY` and verify your sender domain. Without it, emails are saved but not sent.
 4. Make one purchase in PayPal's sandbox and one small real purchase, then refund it.
+
+The studio has a **Launch check** page that shows what is still missing.
+
+![Visitors in the studio admin](docs/screenshots/admin-visitors.png)
 
 ## Where things are
 
@@ -49,7 +53,6 @@ Tests use temporary folders and a local stand-in for PayPal. They never touch yo
 | --- | --- |
 | `server.ts`, `server/` | API, payments, files, emails, database, background jobs |
 | `src/pages`, `src/components` | Store |
-| `src/hero` | 3D emblem and audio analyser |
 | `src/admin` | Studio admin, loaded only on `/studio-admin` |
 | `src/lib` | Player, theme, routing, API client |
 | `data/`, `storage/`, `public/uploads/` | Your data. Not in Git |

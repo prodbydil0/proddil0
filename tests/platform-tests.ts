@@ -567,7 +567,28 @@ try {
     const { id, label: _label, ...colors } = forest;
     assert.strictEqual((await patch({ theme_preset: id, ...colors })).status, 200);
     assert.strictEqual((await api('GET', '/api/config')).data.site.bg_color, '#040D09');
-    assert.deepStrictEqual(THEME_PRESETS.map((p) => p.id), ['obsidian_signal', 'forest_emerald', 'velvet_rose', 'rose_emerald_reverse', 'obsidian_classic']);
+    assert.deepStrictEqual(THEME_PRESETS.map((p) => p.id), ['forest_emerald', 'obsidian_emerald', 'obsidian_signal', 'velvet_rose', 'rose_emerald_reverse', 'obsidian_classic']);
+  });
+
+  await test('Visitors: totals count everyone, one pin per place, country-only visits still get a pin, an open tab adds no page views', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM site_visitors`).run();
+    const add = db.prepare(`INSERT INTO site_visitors (session_id, country_code, country_name, city, region, latitude, longitude, page_path, referrer, device_type, ip_hash, visit_count, first_seen_at, last_seen_at) VALUES (?, 'US', 'United States', 'Atlanta', '', 33.749, -84.388, '/', '', 'mobile', '', 2, ?, ?)`);
+    const now = new Date().toISOString();
+    const earlier = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    db.transaction(() => { for (let i = 0; i < 700; i++) add.run(`bulk_visitor_${i}`, earlier, i < 3 ? now : earlier); })();
+    const visit = (sessionId: string, headers: Record<string, string>, extra: Json = {}) => api('POST', '/api/analytics/visit', { sessionId, pagePath: '/', ...extra }, headers);
+    await visit('country_only_visitor', { 'cf-ipcountry': 'BR' });
+    await visit('unknown_visitor_1', {});
+    await visit('unknown_visitor_1', {}, { heartbeat: true });
+    const { data } = await api('GET', '/api/admin/visitors?range=24h', undefined, admin);
+    assert.deepStrictEqual(data.summary, { activeNow: 5, totalVisitors: 702, totalPageViews: 1402, countriesCount: 2, unknownLocation: 1 });
+    assert.strictEqual(data.countries[0].visitors, 700);
+    assert.strictEqual(data.mapPoints.length, 2);
+    const brazil = data.mapPoints.find((p: Json) => p.country_code === 'BR');
+    assert.ok(brazil.approximate && brazil.latitude < 0 && brazil.longitude < -40);
+    assert.strictEqual(data.mapPoints.find((p: Json) => p.country_code === 'US').visitors, 700);
+    assert.ok(!JSON.stringify(data).includes('bulk_visitor'), 'session ids stay on the server');
   });
 
   await test('Data survives a restart, and a backup restores the earlier state', async () => {
@@ -594,7 +615,7 @@ try {
 
   for (const [fixture, expectation] of [
     ['v2-customized', { accent: '#FF00AA', bg: '#040D09', headline: 'My own headline' }],
-    ['v2-untouched', { accent: '#C8FF00', bg: '#080808', headline: 'Heavy beats. Clear licenses.' }],
+    ['v2-untouched', { accent: '#10B981', bg: '#040D09', headline: 'Futuristic Underground' }],
   ] as const) {
     await test(`Upgrading a ${fixture} database keeps orders, licenses, files and choices`, () => {
       const dir = path.join(ROOT, fixture);

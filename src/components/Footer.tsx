@@ -1,43 +1,54 @@
+import { Disc, Instagram, Music, Send, Youtube } from 'lucide-react';
 import { useStore } from '../lib/store';
 import { getSafeSocialHref } from '../lib/social';
 import { A, Mark } from './ui';
 
+/** Brand shapes that the icon set does not have. */
+const Glyph = ({ d }: { d: string }) => <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={d} /></svg>;
+const SPOTIFY = 'M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.660 0 12 0zm5.521 17.340c-.240.359-.660.480-1.021.240-2.820-1.740-6.360-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.120-.421.180-.780.540-.900 4.560-1.021 8.520-.600 11.640 1.320.420.180.479.659.301 1.020zm1.440-3.300c-.301.420-.841.600-1.262.300-3.239-1.980-8.159-2.580-11.939-1.380-.479.120-1.020-.120-1.140-.600-.120-.480.120-1.021.600-1.141C9.600 9.900 15 10.561 18.720 12.840c.361.181.540.780.241 1.200zm.120-3.360C15.240 8.400 8.820 8.160 5.160 9.301c-.600.179-1.200-.181-1.380-.721-.180-.601.180-1.200.720-1.381 4.260-1.260 11.280-1.020 15.721 1.621.539.300.719 1.020.419 1.560-.299.421-1.020.599-1.559.300z';
+const SOUNDCLOUD = 'M1.175 12.225c-.051 0-.094.046-.101.1l-.233 2.154.233 2.105c.007.058.050.098.101.098.050 0 .090-.040.099-.098l.255-2.105-.270-2.154c0-.057-.045-.100-.090-.100m-.899.828c-.060 0-.091.037-.104.094L0 14.479l.165 1.308c0 .055.045.094.090.094s.089-.045.104-.104l.210-1.319-.210-1.334c0-.061-.044-.090-.090-.090m1.830-1.229c-.061 0-.120.045-.120.104l-.210 2.563.225 2.458c0 .060.045.120.119.120.061 0 .105-.061.121-.120l.254-2.474-.254-2.548c-.016-.060-.061-.120-.121-.120m.945-.089c-.075 0-.135.060-.150.135l-.193 2.640.210 2.544c.016.077.075.138.149.138.075 0 .135-.061.150-.150l.240-2.532-.240-2.623c0-.075-.060-.135-.135-.135m1.155.360c-.005-.090-.075-.149-.159-.149-.090 0-.158.060-.164.149l-.217 2.430.200 2.563c0 .090.074.157.159.157.074 0 .148-.068.148-.158l.227-2.563-.227-2.444.033.015zm.809-1.709c-.101 0-.180.090-.180.181l-.210 3.957.187 2.563c0 .090.080.164.180.164.094 0 .174-.090.180-.180l.209-2.563-.209-3.972c-.008-.104-.088-.180-.180-.180m.959-.914c-.105 0-.195.090-.203.194l-.180 4.872.165 2.548c0 .120.090.209.195.209.104 0 .194-.089.210-.209l.193-2.548-.192-4.856c-.016-.120-.105-.210-.210-.210m.989-.449c-.121 0-.211.089-.225.209l-.165 5.275.165 2.520c.014.119.104.225.225.225.119 0 .225-.105.225-.225l.195-2.520-.196-5.275c0-.120-.105-.225-.225-.225m1.245.045c0-.135-.105-.240-.240-.240-.119 0-.240.105-.240.240l-.149 5.441.149 2.503c.016.135.121.240.256.240s.240-.105.240-.240l.164-2.503-.164-5.456-.016.015zm.749-.134c-.135 0-.255.119-.255.254l-.150 5.322.150 2.473c0 .150.120.255.255.255s.255-.120.255-.270l.150-2.474-.165-5.307c0-.148-.120-.270-.271-.270m1.005.166c-.164 0-.284.135-.284.285l-.103 5.143.135 2.474c0 .149.119.277.284.277.149 0 .271-.120.284-.285l.121-2.443-.135-5.112c-.012-.164-.135-.285-.285-.285m1.184-.945c-.045-.029-.105-.044-.165-.044s-.119.015-.165.044c-.090.054-.149.150-.149.255v.061l-.104 6.048.115 2.449v.008c.008.060.030.135.074.180.058.061.142.104.234.104.080 0 .158-.044.209-.090.058-.060.091-.135.091-.225l.015-.240.117-2.203-.135-6.086c0-.104-.061-.193-.135-.239l-.002-.022zm1.006-.547c-.045-.045-.090-.061-.150-.061-.074 0-.149.016-.209.061-.075.061-.119.150-.119.240v.029l-.137 6.609.076 1.215.061 1.185c0 .164.148.314.328.314.181 0 .330-.150.330-.329l.150-2.414-.150-6.637c0-.120-.074-.221-.165-.277m8.934 3.777c-.405 0-.795.086-1.139.232-.240-2.654-2.460-4.736-5.188-4.736-.659 0-1.305.135-1.889.359-.225.090-.270.180-.285.359v9.368c.016.180.150.330.330.345h8.185C22.681 17.218 24 15.914 24 14.280s-1.319-2.952-2.938-2.952';
+const DISCORD = 'M20.317 4.370a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.210.375-.444.864-.608 1.250a18.270 18.270 0 0 0-5.487 0 12.640 12.640 0 0 0-.617-1.250.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.370a.070.070 0 0 0-.032.027C.533 9.046-.320 13.580.099 18.058a.082.082 0 0 0 .031.057 19.900 19.900 0 0 0 5.993 3.030.078.078 0 0 0 .084-.028 14.090 14.090 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.200 10.200 0 0 0 .372-.292.074.074 0 0 1 .077-.010c3.928 1.793 8.180 1.793 12.062 0a.074.074 0 0 1 .078.010c.120.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.360.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.030.077.077 0 0 0 .032-.054c.500-5.177-.838-9.674-3.549-13.660a.061.061 0 0 0-.031-.030zM8.020 15.330c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.210 0 2.176 1.096 2.157 2.420 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.210 0 2.176 1.096 2.157 2.420 0 1.333-.946 2.418-2.157 2.418Z';
+
 export function Footer() {
   const { site } = useStore();
+  const line = { size: 19, strokeWidth: 1.75 };
   const socials = [
-    ['Instagram', site.instagram_url],
-    ['YouTube', site.youtube_url],
-    ['Telegram', site.telegram_url],
-    ['BeatStars', site.beatstars_url],
-    ['Spotify', site.spotify_url],
-    ['SoundCloud', site.soundcloud_url],
-    ['Discord', site.discord_url],
+    ['Instagram', site.instagram_url, <Instagram {...line} />],
+    ['YouTube', site.youtube_url, <Youtube {...line} />],
+    ['Telegram', site.telegram_url, <Send {...line} />],
+    ['Spotify', site.spotify_url, <Glyph d={SPOTIFY} />],
+    ['SoundCloud', site.soundcloud_url, <Glyph d={SOUNDCLOUD} />],
+    ['Discord', site.discord_url, <Glyph d={DISCORD} />],
+    ['BeatStars', site.beatstars_url, <Music {...line} />],
   ]
-    .map(([label, url]) => ({ label: label as string, href: getSafeSocialHref(url) }))
+    .map(([label, url, icon]) => ({ label: label as string, href: getSafeSocialHref(url as string), icon: icon || <Disc {...line} /> }))
     .filter((s) => s.href);
+  const link = 'text-[0.9375rem] text-muted hover:text-ink transition-colors py-1.5';
   return (
-    <footer className="no-print border-t border-line">
-      <div className="wrap py-12 lg:py-16 grid gap-10 md:grid-cols-[1fr_auto_auto] md:gap-20">
+    <footer className="no-print border-t border-line bg-surface">
+      <div className="wrap py-10 lg:py-14 flex flex-wrap items-start justify-between gap-x-14 gap-y-9">
         <div>
-          <Mark size={56} />
-          <div className="mt-6">
-            <a href={`mailto:${site.support_email}`} className="link text-lg break-all">{site.support_email}</a>
-          </div>
+          <A href="/" className="inline-flex items-center gap-2.5" aria-label={`${site.brand_name}, home`}><Mark size={25} className="text-accent" /><span className="title text-[1.125rem]">{site.brand_name}</span></A>
+          {site.footer_copyright_text && <p className="mt-3.5 text-sm text-muted max-w-[38ch]">{site.footer_copyright_text}</p>}
         </div>
-        <nav aria-label="Footer" className="flex flex-col text-[0.9375rem]">
-          <A href="/licenses" className="py-1.5 text-muted hover:text-ink">{site.nav_licenses_label}</A>
-          <A href="/services" className="py-1.5 text-muted hover:text-ink">{site.footer_services_label || site.nav_services_label}</A>
-          <A href="/orders" className="py-1.5 text-muted hover:text-ink">{site.footer_orders_label || site.nav_orders_label}</A>
+        <nav aria-label="Footer" className="grid grid-cols-2 gap-x-10">
+          <A href="/#catalog" className={link}>{site.nav_catalog_label}</A>
+          <A href="/services" className={link}>{site.footer_services_label || site.nav_services_label}</A>
+          <A href="/licenses" className={link}>{site.nav_licenses_label}</A>
+          <A href="/orders" className={link}>{site.footer_orders_label || site.nav_orders_label}</A>
         </nav>
-        {socials.length > 0 && (
-          <nav aria-label="Social media" className="flex flex-col text-[0.9375rem]">
-            {socials.map((s) => (
-              <a key={s.label} href={s.href} target="_blank" rel="noopener noreferrer" className="py-1.5 text-muted hover:text-ink">{s.label}</a>
-            ))}
-          </nav>
-        )}
+        <div>
+          <a href={`mailto:${site.support_email}`} className="link break-all">{site.support_email}</a>
+          {socials.length > 0 && (
+            <ul className="mt-4 flex flex-wrap gap-2">
+              {socials.map((s) => (
+                <li key={s.label}><a href={s.href} target="_blank" rel="noopener noreferrer" aria-label={s.label} title={s.label} className="grid place-items-center w-11 h-11 rounded-[10px] border border-line text-muted transition duration-300 hover:text-on-accent hover:bg-accent hover:border-accent hover:-translate-y-0.5">{s.icon}</a></li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
-      {site.footer_copyright_text && <p className="wrap pb-8 text-sm text-muted">{site.footer_copyright_text}</p>}
+      <p className="wrap pb-7 text-[0.8125rem] text-muted">© {new Date().getFullYear()} {site.brand_name}</p>
     </footer>
   );
 }

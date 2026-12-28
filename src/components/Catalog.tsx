@@ -1,27 +1,36 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { LayoutGrid, List, Search, SlidersHorizontal, X } from 'lucide-react';
+import { AudioLines, Check, LayoutGrid, List, Search, ShoppingBag, SlidersHorizontal, X } from 'lucide-react';
 import type { Beat } from '../types';
-import { cart, favorites, toTrack, useStore } from '../lib/store';
+import { cart, catalogView, favorites, putInCart, toTrack, useStore } from '../lib/store';
 import { replaceQuery, useLocation, navigate } from '../lib/router';
-import { openLicense } from '../lib/checkout';
+import { buyNow, openCart, openLicense } from '../lib/checkout';
 import { usePlayer, type Track } from '../lib/player';
 import { clock, money } from '../lib/format';
-import { A, Cover, FavoriteButton, PlayButton, ShareButton, Sheet } from './ui';
-import { Waveform } from './Waveform';
+import { A, Cover, Equalizer, FavoriteButton, PlayButton, Sheet } from './ui';
 
 const SORTS = { new: 'Newest', popular: 'Most played', az: 'Title, A to Z', slow: 'BPM, low to high', fast: 'BPM, high to low' } as const;
 type Sort = keyof typeof SORTS;
 
-function BuyButton({ beat, from, className = '' }: { beat: Beat; from: number; className?: string }) {
-  const inCart = cart.use().some((c) => c.beatId === beat.id);
-  if (!beat.purchasable) {
-    return <A href={`/beat/${beat.slug}`} className={`btn btn-sm text-muted border-line ${className}`}>{beat.is_demo_track ? 'Demo' : 'Details'}</A>;
-  }
+/** One tap puts the Basic Lease in the cart. The license can still be changed there. */
+export function CartButton({ beat, className = '', compact = false, solid = false }: { beat: Beat; className?: string; compact?: boolean; solid?: boolean }) {
+  const { licenses } = useStore();
+  const saved = cart.use().find((c) => c.beatId === beat.id);
+  const price = licenses.find((l) => l.slug === (saved?.license || 'basic_lease'))?.price_usd ?? 0;
+  if (!beat.purchasable) return <A href={`/beat/${beat.slug}`} className={`btn btn-line text-muted ${className}`}>{beat.is_demo_track ? 'Demo track' : 'Details'}</A>;
+  if (beat.is_reserved) return <button type="button" className={`btn btn-line ${className}`} onClick={() => openLicense(beat)}>On hold</button>;
+  if (saved) return <button type="button" className={`btn btn-line ${className}`} aria-pressed="true" onClick={openCart} aria-label={`In cart: ${beat.title}. Open the cart`}><Check size={17} strokeWidth={2.4} className="animate-[pop_.35s_var(--ease)]" />In cart</button>;
   return (
-    <button type="button" className={`btn btn-sm btn-line ${className}`} onClick={() => openLicense(beat)} aria-label={`License ${beat.title}, from ${money(from)}`}>
-      {beat.is_reserved ? 'On hold' : inCart ? 'In cart' : <span className="num">{money(from)}</span>}
+    <button type="button" className={`btn ${solid ? 'btn-primary' : 'btn-soft'} ${className}`} onClick={() => putInCart({ beatId: beat.id, license: 'basic_lease' })} aria-label={`${compact ? money(price) : 'Add to cart'}: ${compact ? 'add ' : ''}${beat.title}${compact ? ' to cart' : `, ${money(price)}`}`}>
+      <ShoppingBag size={16} strokeWidth={2.1} className={compact ? 'max-sm:hidden' : ''} />{compact ? <span className="num">{money(price)}</span> : 'Add to cart'}
     </button>
   );
+}
+
+/** The drawer with waveform and licenses. It lives in the address (/?beat=name), so it can be shared. */
+export function openTrack(slug: string) {
+  const next = new URLSearchParams(window.location.search);
+  next.set('beat', slug);
+  replaceQuery(next);
 }
 
 /** Keeps the cover in place while the beat page opens around it, in browsers that support it. */
@@ -33,67 +42,97 @@ function openBeat(e: React.MouseEvent<HTMLAnchorElement>, slug: string) {
   navigate(`/beat/${slug}`, { transition: true });
 }
 
-function Row({ beat, track, queue, from }: { beat: Beat; track: Track; queue: Track[]; from: number }) {
-  const active = usePlayer((s) => s.track?.id === beat.id);
+function InspectButton({ beat, className = '' }: { beat: Beat; className?: string }) {
   return (
-    <li
-      data-beat={beat.slug}
-      className={`grid items-center gap-x-4 lg:gap-x-6 py-3.5 border-b border-line transition-colors grid-cols-[auto_minmax(0,1fr)_auto] md:grid-cols-[auto_minmax(0,1fr)_auto_auto] xl:grid-cols-[auto_minmax(0,1.1fr)_minmax(0,1fr)_auto_auto] ${active ? 'bg-surface' : 'hover:bg-surface'}`}
-    >
-      <div className="relative flex-none lg:flex lg:items-center lg:gap-6 lg:pl-1">
-        <PlayButton track={track} queue={queue} className="max-lg:absolute max-lg:inset-0 max-lg:m-auto max-lg:z-[1]" />
-        <Cover url={beat.cover_url} sizes="80px" className="w-[72px] lg:w-20" />
+    <button type="button" className={className} aria-haspopup="dialog" aria-label={`Waveform and details of ${beat.title}`} title="Waveform and details" onClick={() => openTrack(beat.slug)}>
+      <AudioLines size={19} strokeWidth={1.75} />
+    </button>
+  );
+}
+
+const LIST_COLUMNS = 'grid-cols-[auto_minmax(0,1fr)_auto] md:grid-cols-[1.5rem_auto_minmax(0,1fr)_5rem_auto] lg:grid-cols-[1.5rem_112px_minmax(0,1fr)_5rem_5.5rem_3.5rem_3.5rem_10.25rem] xl:grid-cols-[1.5rem_112px_minmax(0,1fr)_5rem_6rem_4rem_4rem_18.75rem]';
+
+function Row({ beat, track, queue, index }: { beat: Beat; track: Track; queue: Track[]; index: number }) {
+  const active = usePlayer((s) => s.track?.id === beat.id);
+  const playing = usePlayer((s) => s.playing && s.track?.id === beat.id);
+  return (
+    <li data-beat={beat.slug} className={`group grid items-center gap-x-3.5 lg:gap-x-5 px-2 sm:px-3 py-2.5 border-b border-line last:border-b-0 transition-colors ${LIST_COLUMNS} ${active ? 'bg-raised' : 'hover:bg-raised/60'}`}>
+      <span className="num text-sm text-muted text-right max-md:hidden">{active ? <Equalizer on={playing} /> : index + 1}</span>
+      <div className="flex items-center gap-3">
+        <PlayButton track={track} queue={queue} className="max-sm:absolute max-sm:z-[1] max-sm:ml-1.5 max-sm:bg-bg/80" />
+        <div className="zoom rounded-[10px] w-14"><Cover url={beat.cover_url} sizes="56px" className="w-14 rounded-none" /></div>
       </div>
       <div className="min-w-0">
-        <h3 className="display text-[1.25rem] sm:text-[1.5rem] leading-[1.15] line-clamp-2 sm:truncate sm:block">
-          <A href={`/beat/${beat.slug}`} onClick={(e) => openBeat(e, beat.slug)} className={`hover:text-accent ${active ? 'text-accent' : ''}`}>{beat.title}</A>
+        <h3 className="title text-[0.9375rem] sm:text-base truncate">
+          <A href={`/beat/${beat.slug}`} onClick={(e) => openBeat(e, beat.slug)} className={`hover:text-accent transition-colors ${active ? 'text-accent' : ''}`}>{beat.title}</A>
         </h3>
-        <p className="text-sm lg:text-[0.9375rem] text-muted truncate">{beat.genre}<span className="max-sm:hidden">, {beat.mood.replace(/\s*[·,]\s*/g, ', ').toLowerCase()}</span></p>
-        <p className="num md:hidden text-sm text-ink/80 truncate">{beat.bpm} BPM, {beat.musical_key}</p>
+        <p className="text-sm text-muted truncate"><span className="md:hidden num">{beat.bpm} · {beat.musical_key}</span><span className="max-md:hidden">{beat.genre}</span></p>
       </div>
-      <Waveform track={track} queue={queue} bars={90} className="hidden xl:block h-10" />
-      <dl className="num hidden md:grid grid-cols-[4.75rem_5.5rem_3rem] text-[0.9375rem]">
-        <div><dt className="visually-hidden">Tempo</dt><dd>{beat.bpm} <span className="text-muted text-sm">BPM</span></dd></div>
-        <div><dt className="visually-hidden">Key</dt><dd className="truncate">{beat.musical_key}</dd></div>
-        <div><dt className="visually-hidden">Length</dt><dd className="text-muted">{clock(beat.duration_sec)}</dd></div>
-      </dl>
-      <div className="flex items-center">
-        <FavoriteButton id={beat.id} title={beat.title} className="max-sm:hidden" />
-        <ShareButton path={`/beat/${beat.slug}`} title={beat.title} className="max-lg:hidden" />
-        <BuyButton beat={beat} from={from} className="ml-1.5 lg:min-w-[6.5rem]" />
+      <span className="num text-sm max-md:hidden">{beat.bpm} <span className="text-muted">BPM</span></span>
+      <span className="num text-sm max-lg:hidden">{beat.musical_key}</span>
+      <span className="num text-sm text-muted max-lg:hidden">{beat.play_count}<span className="visually-hidden"> plays</span></span>
+      <span className="num text-sm text-muted max-lg:hidden">{clock(beat.duration_sec)}</span>
+      <div className="flex items-center justify-end gap-1.5">
+        <InspectButton beat={beat} className="icon-btn max-sm:hidden" />
+        <FavoriteButton id={beat.id} title={beat.title} className="max-xl:hidden" />
+        {beat.purchasable && !beat.is_reserved && <button type="button" className="btn btn-rose btn-sm max-xl:hidden" onClick={() => buyNow(beat, 'exclusive_lease')} aria-label={`Exclusive license for ${beat.title}`}>Exclusive</button>}
+        <CartButton beat={beat} compact className="btn-sm lg:min-w-[6.75rem]" />
       </div>
     </li>
   );
 }
 
-function Card({ beat, track, queue, from }: { beat: Beat; track: Track; queue: Track[]; from: number }) {
+function Card({ beat, track, queue }: { beat: Beat; track: Track; queue: Track[] }) {
+  const { licenses, site } = useStore();
   const active = usePlayer((s) => s.track?.id === beat.id);
+  const playing = usePlayer((s) => s.playing && s.track?.id === beat.id);
+  const price = (slug: string) => licenses.find((l) => l.slug === slug)?.price_usd ?? 0;
   return (
-    <li data-beat={beat.slug} className="min-w-0">
-      <div className="relative group">
-        <A href={`/beat/${beat.slug}`} onClick={(e) => openBeat(e, beat.slug)} tabIndex={-1} aria-hidden="true">
-          <Cover url={beat.cover_url} sizes="(min-width:1280px) 22vw, (min-width:768px) 30vw, 46vw" className="w-full" />
+    <li data-beat={beat.slug} className={`group reveal card min-w-0 flex flex-col overflow-hidden transition-colors duration-300 ${active ? 'border-accent/70' : 'hover:border-accent/45'}`}>
+      <div className="relative zoom">
+        <A href={`/beat/${beat.slug}`} onClick={(e) => openBeat(e, beat.slug)} tabIndex={-1} aria-hidden="true" className="block">
+          <Cover url={beat.cover_url} sizes="(min-width:1400px) 420px, (min-width:1024px) 31vw, 47vw" className="w-full rounded-none" />
+          <span className="absolute inset-0 bg-gradient-to-t from-surface/70 via-transparent to-transparent" />
         </A>
-        <PlayButton track={track} queue={queue} size="md" className="absolute left-3 bottom-3" />
-        <FavoriteButton id={beat.id} title={beat.title} className="absolute right-2 top-2 bg-bg text-ink" />
+        <PlayButton track={track} queue={queue} size="cover" className="absolute inset-0 m-auto" />
+        <InspectButton beat={beat} className="icon-btn absolute right-2.5 bottom-2.5 bg-bg/80 text-ink hover:text-accent! max-sm:hidden" />
+        <FavoriteButton id={beat.id} title={beat.title} className="absolute right-1.5 top-1.5 sm:right-2.5 sm:top-2.5 bg-bg/80 text-ink" />
+        {active && <span className="absolute left-3.5 bottom-3.5"><Equalizer on={playing} /></span>}
       </div>
-      <h3 className="display mt-3.5 text-[1.25rem] sm:text-[1.5rem] leading-[1.15] truncate">
-        <A href={`/beat/${beat.slug}`} onClick={(e) => openBeat(e, beat.slug)} className={`hover:text-accent ${active ? 'text-accent' : ''}`}>{beat.title}</A>
-      </h3>
-      <p className="num text-sm text-muted truncate">{beat.bpm} BPM, {beat.musical_key}</p>
-      <BuyButton beat={beat} from={from} className="mt-3" />
+      <div className="flex flex-1 flex-col p-3 sm:p-5">
+        <div className="flex items-start justify-between gap-3">
+          <h3 className="title text-[0.875rem] sm:text-[1.0625rem] line-clamp-2">
+            <A href={`/beat/${beat.slug}`} onClick={(e) => openBeat(e, beat.slug)} className={`hover:text-accent transition-colors ${active ? 'text-accent' : ''}`}>{beat.title}</A>
+          </h3>
+          <span className="num text-accent text-[1.0625rem] leading-tight max-sm:hidden">{money(price('basic_lease'))}</span>
+        </div>
+        <p className="num mt-1.5 text-[0.8125rem] text-muted">{beat.bpm} BPM · {beat.musical_key}<span className="max-sm:hidden"> · <span className="font-[family-name:var(--font-body)] tracking-normal">{beat.genre}</span></span></p>
+        {beat.description && <p className="mt-2.5 text-sm text-ink/75 line-clamp-2 text-pretty max-sm:hidden">{beat.description}</p>}
+        <div className="mt-auto pt-4 grid gap-2">
+          <CartButton beat={beat} className="max-sm:min-h-11 max-sm:px-2 max-sm:text-sm" />
+          {beat.purchasable && !beat.is_reserved && (
+            <div className="grid grid-cols-2 gap-2 max-sm:hidden">
+              <button type="button" className="btn btn-line btn-sm" onClick={() => buyNow(beat, 'basic_lease')} aria-label={`Buy ${site.basic_button_prefix} license for ${beat.title}`}>Buy {site.basic_button_prefix}</button>
+              <button type="button" className="btn btn-rose btn-sm" onClick={() => buyNow(beat, 'exclusive_lease')} aria-label={`${site.exclusive_button_prefix} ${money(price('exclusive_lease'))}, license for ${beat.title}`}>{site.exclusive_button_prefix} <span className="num">{money(price('exclusive_lease'))}</span></button>
+            </div>
+          )}
+        </div>
+      </div>
     </li>
   );
 }
 
 export function BeatList({ beats, view = 'list' }: { beats: Beat[]; view?: 'list' | 'grid' }) {
-  const { licenses } = useStore();
-  const from = Math.min(...licenses.map((l) => l.price_usd));
   const tracks = useMemo(() => beats.map(toTrack), [beats]);
   return view === 'list' ? (
-    <ul className="border-t border-line">{beats.map((b, i) => <Row key={b.id} beat={b} track={tracks[i]} queue={tracks} from={from} />)}</ul>
+    <div className="card overflow-hidden">
+      <div aria-hidden="true" className={`max-lg:hidden grid gap-x-5 px-3 py-2.5 border-b border-line text-[0.8125rem] text-muted ${LIST_COLUMNS}`}>
+        <span className="text-right">#</span><span /><span>Beat</span><span>Tempo</span><span>Key</span><span>Plays</span><span>Length</span><span />
+      </div>
+      <ol>{beats.map((b, i) => <Row key={b.id} beat={b} track={tracks[i]} queue={tracks} index={i} />)}</ol>
+    </div>
   ) : (
-    <ul className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-4 lg:gap-x-6 gap-y-10">{beats.map((b, i) => <Card key={b.id} beat={b} track={tracks[i]} queue={tracks} from={from} />)}</ul>
+    <ul className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-6">{beats.map((b, i) => <Card key={b.id} beat={b} track={tracks[i]} queue={tracks} />)}</ul>
   );
 }
 
@@ -130,7 +169,7 @@ export function Catalog() {
     fav: params.get('fav') === '1',
   };
   const sort: Sort = (params.get('sort') as Sort) in SORTS ? (params.get('sort') as Sort) : 'new';
-  const view = params.get('view') === 'grid' ? 'grid' : 'list';
+  const view = catalogView.use();
   const update = (patch: Record<string, string>) => {
     const next = new URLSearchParams(window.location.search);
     for (const [k, v] of Object.entries(patch)) v ? next.set(k, v) : next.delete(k);
@@ -169,7 +208,7 @@ export function Catalog() {
     return [...list].sort(by[sort]);
   }, [beats, q, f.genre, f.key, f.mood, f.tag, f.min, f.max, f.fav, sort, favs]);
 
-  const active = [f.genre, f.key, f.mood, f.tag, f.min || f.max, f.fav].filter(Boolean).length;
+  const active = [f.key, f.mood, f.tag, f.min || f.max, f.fav].filter(Boolean).length;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -185,48 +224,52 @@ export function Catalog() {
   const pairs = (list: string[]): Array<[string, string]> => [any, ...list.map((x): [string, string] => [x, x])];
 
   return (
-    <section id="beats" aria-labelledby="beats-title" className="wrap pt-[calc(var(--section)*.6)] pb-[var(--section)] scroll-mt-[var(--header)]">
-      <div className="flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
-        <h2 id="beats-title" className="display text-[length:var(--step-1)]">{site.catalog_headline}</h2>
-        <div className="flex flex-1 basis-full sm:basis-auto items-center gap-2 sm:max-w-[640px]">
-          <div className="relative flex-1">
-            <Search size={19} strokeWidth={1.75} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none" />
-            <input ref={search} type="search" value={f.q} onChange={(e) => update({ q: e.target.value })} placeholder={site.catalog_search_placeholder} aria-label="Search beats" className="input pl-11" />
+    <section id="catalog" aria-labelledby="catalog-title" className="wrap py-[var(--section)] scroll-mt-[calc(var(--header)-1rem)]">
+      <div className="reveal flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
+        <h2 id="catalog-title" className="display text-[length:var(--step-1)]">
+          {site.catalog_headline} <span role="status" className="num not-italic text-[0.42em] text-muted align-middle whitespace-nowrap">{shown.length === 1 ? '1 beat' : `${shown.length} beats`}</span>
+        </h2>
+        <div className="flex flex-1 basis-full lg:basis-auto flex-wrap items-center lg:justify-end gap-2">
+          <div className="relative flex-1 basis-full sm:basis-[220px] lg:max-w-[300px]">
+            <Search size={18} strokeWidth={1.75} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none" />
+            <input ref={search} type="search" value={f.q} onChange={(e) => update({ q: e.target.value })} placeholder={site.catalog_search_placeholder} aria-label="Search beats" className="input pl-10.5" />
           </div>
-          <button type="button" className="btn btn-line max-sm:px-3.5" onClick={() => setFiltersOpen(true)} aria-haspopup="dialog">
-            <SlidersHorizontal size={18} strokeWidth={1.75} />
-            <span className="max-sm:visually-hidden">Filter</span>
-            {active > 0 && <span className="num" aria-label={`${active} active`}>{active}</span>}
+          <select className="input w-auto max-sm:flex-1 max-sm:min-w-0" aria-label="Sort by" value={sort} onChange={(e) => update({ sort: e.target.value === 'new' ? '' : e.target.value })}>
+            {Object.entries(SORTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+          <button type="button" className="btn btn-line min-h-12" onClick={() => setFiltersOpen(true)} aria-haspopup="dialog">
+            <SlidersHorizontal size={17} strokeWidth={1.75} />Filter
+            {active > 0 && <span className="num text-accent" aria-label={`${active} active`}>{active}</span>}
           </button>
-          <div role="group" aria-label="Layout" className="hidden sm:flex">
-            <button type="button" className="icon-btn" aria-pressed={view === 'list'} aria-label="List" onClick={() => update({ view: '' })}><List size={21} strokeWidth={1.75} /></button>
-            <button type="button" className="icon-btn" aria-pressed={view === 'grid'} aria-label="Grid" onClick={() => update({ view: 'grid' })}><LayoutGrid size={19} strokeWidth={1.75} /></button>
+          <div role="group" aria-label="Layout" className="flex rounded-[10px] border border-line p-0.5">
+            {([['grid', 'Grid', LayoutGrid], ['list', 'List', List]] as const).map(([id, label, Icon]) => (
+              <button key={id} type="button" className="icon-btn w-10! h-10.5! aria-pressed:bg-raised" aria-pressed={view === id} aria-label={label} onClick={() => catalogView.set(id)}><Icon size={18} strokeWidth={1.75} /></button>
+            ))}
           </div>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 mt-8 mb-4">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <p role="status" className="num text-muted mr-2">{shown.length === 1 ? '1 beat' : `${shown.length} beats`}</p>
-          {([['genre', f.genre], ['key', f.key], ['mood', f.mood], ['tag', f.tag]] as const).filter(([, v]) => v).map(([k, v]) => (
-            <button key={k} type="button" className="btn btn-sm btn-line" onClick={() => update({ [k]: '' })} aria-label={`Remove filter ${v}`}>{v}<X size={15} /></button>
-          ))}
-          {(f.min || f.max) && <button type="button" className="btn btn-sm btn-line num" onClick={() => update({ min: '', max: '' })} aria-label="Remove tempo filter">{f.min || '0'} to {f.max || '260'} BPM<X size={15} /></button>}
-          {f.fav && <button type="button" className="btn btn-sm btn-line" onClick={() => update({ fav: '' })} aria-label="Remove favorites filter">Favorites<X size={15} /></button>}
-          {(active > 0 || f.q) && <button type="button" className="btn btn-quiet text-sm ml-1" onClick={clear}>Clear all</button>}
-        </div>
-        <label className="flex items-center gap-2 text-[0.9375rem]">
-          <span className="text-muted">Sort</span>
-          <select className="bg-bg text-ink h-11 pr-1" value={sort} onChange={(e) => update({ sort: e.target.value === 'new' ? '' : e.target.value })}>
-            {Object.entries(SORTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          </select>
-        </label>
+      <div role="group" aria-label="Genre" className="mt-7 -mx-[var(--gutter)] px-[var(--gutter)] flex gap-2 overflow-x-auto [scrollbar-width:none]">
+        {['', ...options.genres].map((g) => (
+          <button key={g || 'all'} type="button" aria-pressed={f.genre === g} onClick={() => update({ genre: g })} className="flex-none h-10 px-4 rounded-full border border-line text-sm font-medium text-ink/80 transition-colors hover:border-accent hover:text-ink aria-pressed:bg-accent aria-pressed:border-accent aria-pressed:text-on-accent">
+            {g || 'All genres'}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 mt-4 mb-6 empty:mb-3">
+        {([['key', f.key], ['mood', f.mood], ['tag', f.tag]] as const).filter(([, v]) => v).map(([k, v]) => (
+          <button key={k} type="button" className="btn btn-sm btn-line" onClick={() => update({ [k]: '' })} aria-label={`Remove filter ${v}`}>{v}<X size={15} /></button>
+        ))}
+        {(f.min || f.max) && <button type="button" className="btn btn-sm btn-line num" onClick={() => update({ min: '', max: '' })} aria-label="Remove tempo filter">{f.min || '0'} to {f.max || '260'} BPM<X size={15} /></button>}
+        {f.fav && <button type="button" className="btn btn-sm btn-line" onClick={() => update({ fav: '' })} aria-label="Remove favorites filter">Favorites<X size={15} /></button>}
+        {(active > 0 || f.q) && <button type="button" className="btn btn-quiet text-sm ml-1" onClick={clear}>Clear all</button>}
       </div>
 
       {shown.length ? (
         <BeatList beats={shown} view={view} />
       ) : (
-        <div className="border-y border-line py-20 text-center">
+        <div className="card py-20 px-6 text-center">
           <p className="text-lg">{beats.length ? site.catalog_empty_text : 'No beats are published right now.'}</p>
           {beats.length > 0 && <button type="button" className="btn btn-line mt-5" onClick={clear}>Show all beats</button>}
         </div>
@@ -234,7 +277,6 @@ export function Catalog() {
 
       <Sheet open={filtersOpen} onClose={() => setFiltersOpen(false)} title="Filter beats">
         <div className="grid gap-6">
-          <Select label="Genre" value={f.genre} options={pairs(options.genres)} onChange={(genre) => update({ genre })} />
           <Select label="Key" value={f.key} options={pairs(options.keys)} onChange={(key) => update({ key })} />
           <Select label="Mood" value={f.mood} options={pairs(options.moods)} onChange={(mood) => update({ mood })} />
           <Select label="Tag" value={f.tag} options={pairs(options.tags)} onChange={(tag) => update({ tag })} />

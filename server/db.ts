@@ -689,14 +689,15 @@ async function refreshMissingWaveforms(db: Database.Database): Promise<void> {
   }
 }
 
-const DEMO_SLUGS = new Set([
-  'emerald-nocturne',
-  'velvet-session-99',
-  'after-hours-fader',
-  'midnight-session',
-  'rose-static',
-  'studer-reel-01',
-]);
+const DEFAULTS_VERSION = '4';
+const DEMO_COVERS: Record<string, string> = {
+  'emerald-nocturne': '/photos/cover-emerald-nocturne-1200.webp',
+  'velvet-session-99': '/photos/cover-velvet-session-1200.webp',
+  'after-hours-fader': '/photos/cover-after-hours-1200.webp',
+  'midnight-session': '/photos/cover-midnight-session-1200.webp',
+  'rose-static': '/photos/cover-rose-static-1200.webp',
+  'studer-reel-01': '/photos/cover-studer-reel-1200.webp',
+};
 
 /** Version 2 showed notes meant for the administrator on public pages. Only untouched texts are replaced. */
 const SERVICE_TEXT_FIXES: Array<[string, string]> = [
@@ -732,36 +733,35 @@ const SERVICE_TEXT_FIXES: Array<[string, string]> = [
  * and copy are left exactly as they are.
  */
 function adoptNewDefaultsIfUntouched(db: Database.Database, defaults: Record<string, unknown>): void {
-  if (db.prepare(`SELECT 1 FROM site_settings WHERE key = 'defaults_version'`).get()) return;
+  const seen = db.prepare(`SELECT value_json FROM site_settings WHERE key = 'defaults_version'`).get() as { value_json: string } | undefined;
+  if (seen?.value_json === `"${DEFAULTS_VERSION}"`) return;
   const now = new Date().toISOString();
   const customised = db
     .prepare(`SELECT 1 FROM admin_audit_logs WHERE action IN ('SITE_SETTINGS_UPDATED', 'SITE_IMAGE_UPLOADED') LIMIT 1`)
     .get();
   if (!customised) {
-    // Demo tracks still carrying their original stock cover get the new artwork; edited or real beats do not.
+    // Demo tracks still carrying a cover that came with the store get the current one; edited or real beats do not.
     const demoRows = db
-      .prepare(`SELECT id, slug, private_wav_path FROM beats WHERE cover_url LIKE '/src/assets/images/%'`)
+      .prepare(`SELECT id, slug, private_wav_path FROM beats WHERE cover_url LIKE '/src/assets/images/%' OR cover_url LIKE '/art/%'`)
       .all() as Array<{ id: string; slug: string; private_wav_path: string }>;
     for (const row of demoRows) {
-      if (DEMO_SLUGS.has(row.slug) && isGeneratedAssetPath(row.private_wav_path)) {
-        db.prepare(`UPDATE beats SET cover_url = ? WHERE id = ?`).run(`/art/${row.slug}-1200.webp`, row.id);
+      if (DEMO_COVERS[row.slug] && isGeneratedAssetPath(row.private_wav_path)) {
+        db.prepare(`UPDATE beats SET cover_url = ? WHERE id = ?`).run(DEMO_COVERS[row.slug], row.id);
       }
     }
 
     const keepOwn = new Set(['support_email', 'admin_notification_email', 'email_from', 'email_provider']);
     const write = db.prepare(`INSERT OR REPLACE INTO site_settings (key, value_json, updated_at) VALUES (?, ?, ?)`);
     for (const [key, value] of Object.entries(defaults)) {
-      if (!keepOwn.has(key) && !key.endsWith('_url')) write.run(key, JSON.stringify(value), now);
+      if (!keepOwn.has(key) && (key === 'hero_image_url' || !key.endsWith('_url'))) write.run(key, JSON.stringify(value), now);
     }
-    // Version 2 shipped a stock studio photo. An empty value shows the 3D emblem instead.
-    db.prepare(`UPDATE site_settings SET value_json = '""', updated_at = ? WHERE key = 'hero_image_url' AND value_json LIKE '"/src/assets/images/%'`).run(now);
   }
   for (const [before, after] of SERVICE_TEXT_FIXES) {
     for (const column of ['description', 'turnaround_text', 'revisions_text']) {
       db.prepare(`UPDATE service_configs SET ${column} = ? WHERE ${column} = ?`).run(after, before);
     }
   }
-  db.prepare(`INSERT INTO site_settings (key, value_json, updated_at) VALUES ('defaults_version', '3', ?)`).run(now);
+  db.prepare(`INSERT OR REPLACE INTO site_settings (key, value_json, updated_at) VALUES ('defaults_version', ?, ?)`).run(JSON.stringify(DEFAULTS_VERSION), now);
 }
 
 async function seedInitialData(db: Database.Database, existingDatabase: boolean): Promise<void> {
@@ -900,7 +900,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
         mood: 'Nocturnal · Heavy',
         tags: ['808', 'dark', 'late-night'],
         description: 'Slow-attack pads over a saturated 808 that slides between the kicks. Room left in the middle for a low vocal.',
-        cover_url: '/art/emerald-nocturne-1200.webp',
+        cover_url: DEMO_COVERS['emerald-nocturne'],
         featured: 1,
         rootMidi: 42,
         seed: 1,
@@ -915,7 +915,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
         mood: 'Warm · Unstable',
         tags: ['experimental', 'swing', 'detuned'],
         description: 'Detuned keys on a swung grid. The drums sit slightly behind so the vocal can push.',
-        cover_url: '/art/velvet-session-99-1200.webp',
+        cover_url: DEMO_COVERS['velvet-session-99'],
         featured: 0,
         rootMidi: 36,
         seed: 2,
@@ -930,7 +930,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
         mood: 'Aggressive · Raw',
         tags: ['rage', 'synth', 'hard'],
         description: 'Clipped synth lead, fast hats and a kick that never leaves the front. Built for short, loud verses.',
-        cover_url: '/art/after-hours-fader-1200.webp',
+        cover_url: DEMO_COVERS['after-hours-fader'],
         featured: 0,
         rootMidi: 38,
         seed: 3,
@@ -945,7 +945,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
         mood: 'Atmospheric · Intimate',
         tags: ['ambient', 'minimal', 'melodic'],
         description: 'Wide pads and a half-time pocket. Drums stay out of the way for the first eight bars.',
-        cover_url: '/art/midnight-session-1200.webp',
+        cover_url: DEMO_COVERS['midnight-session'],
         featured: 0,
         rootMidi: 45,
         seed: 4,
@@ -960,7 +960,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
         mood: 'Moody · Melodic',
         tags: ['melodic', 'bells', 'minimal'],
         description: 'Bell melody with a long tail and a weighted sub. Hook-first arrangement.',
-        cover_url: '/art/rose-static-1200.webp',
+        cover_url: DEMO_COVERS['rose-static'],
         featured: 0,
         rootMidi: 43,
         seed: 5,
@@ -975,7 +975,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
         mood: 'Industrial · Cold',
         tags: ['industrial', 'metallic', '808'],
         description: 'Metallic percussion and a distorted low end, arranged in hard cuts.',
-        cover_url: '/art/studer-reel-01-1200.webp',
+        cover_url: DEMO_COVERS['studer-reel-01'],
         featured: 0,
         rootMidi: 40,
         seed: 6,
@@ -1016,51 +1016,56 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
   }
 
   // 4. Seed Default Site Settings (Full Shopify-Style Storefront Controls)
-  const { id: presetId, label: _label, ...presetColors } = THEME_PRESETS.find((p) => p.id === 'obsidian_signal')!;
+  const { id: presetId, label: _label, ...presetColors } = THEME_PRESETS.find((p) => p.id === 'forest_emerald')!;
   const defaultSettings: Record<string, unknown> = {
     theme_preset: presetId,
     ...presetColors,
-    font_style: 'industrial',
-    border_radius_style: 'sharp',
+    font_style: 'editorial',
+    border_radius_style: 'soft',
     motion_style: 'fluid',
 
-    announcement_enabled: 'false',
-    announcement_text: 'Untagged MP3, WAV and stems unlock as soon as PayPal confirms your payment.',
+    announcement_enabled: 'true',
+    announcement_text: 'Untagged MP3, WAV and stems unlock as soon as your payment is confirmed.',
     announcement_link_label: 'Browse beats',
     brand_name: 'prod.dil0',
-    tagline: 'Independent beats and licensing',
-    nav_catalog_label: 'Beats',
+    tagline: 'Beats, licensing and mixing',
+    nav_catalog_label: 'Catalog',
     nav_licenses_label: 'Licenses',
     nav_services_label: 'Services',
     nav_orders_label: 'Orders',
     nav_cta_label: 'Browse beats',
 
-    hero_kicker: 'Trap, rage and experimental production',
-    hero_headline: 'Heavy beats. Clear licenses.',
+    hero_kicker: 'Available for licensing',
+    hero_headline: 'Futuristic Underground',
     hero_subheadline:
-      'Original instrumentals by prod.dil0. Hear the tagged preview, choose a license, and get the untagged files once your payment is confirmed.',
-    hero_primary_cta: 'Browse beats',
-    hero_secondary_cta: 'Compare licenses',
-    hero_image_url: '',
-    show_hero_3d: 'true',
+      'Dark trap, rage and ambient beats from a late-night studio. Lease one for your next release, or take the exclusive and it leaves the store.',
+    hero_primary_cta: 'Browse the vault',
+    hero_secondary_cta: 'Custom production',
+    hero_image_url: '/photos/console-1200.webp',
+    hero_stat_1_title: 'MP3, WAV and stems',
+    hero_stat_1_sub: 'in every beat license',
+    hero_stat_2_title: 'Exclusive means gone',
+    hero_stat_2_sub: 'the beat leaves the store',
+    hero_stat_3_title: 'Straight to the producer',
+    hero_stat_3_sub: 'no marketplace in between',
 
     show_catalog_section: 'true',
     catalog_kicker: '',
-    catalog_headline: 'Beats',
+    catalog_headline: 'Latest drops',
     catalog_search_placeholder: 'Title, mood, key, tag',
-    catalog_empty_text: 'Nothing matches these filters.',
+    catalog_empty_text: 'Nothing here with that combination. Try a wider tempo or another genre.',
     basic_button_prefix: 'Basic',
     exclusive_button_prefix: 'Exclusive',
 
     show_licenses_section: 'true',
     licenses_kicker: '',
-    licenses_headline: 'Two licenses. Read them before you buy.',
+    licenses_headline: 'Two ways to license a beat',
     basic_badge_text: 'Non-exclusive',
     exclusive_badge_text: 'Exclusive, removed from the store',
 
     show_services_section: 'true',
     services_kicker: '',
-    services_headline: 'Mixing and custom beats',
+    services_headline: 'Work with me',
     services_link_label: 'All service details',
     services_cta_label: 'Start a brief',
     services_page_kicker: '',
@@ -1071,7 +1076,7 @@ async function seedInitialData(db: Database.Database, existingDatabase: boolean)
     show_about_section: 'true',
     about_headline: 'One producer, start to finish',
     about_text:
-      'prod.dil0 writes, mixes and licenses every beat in this store directly. There is no marketplace in between, so questions about a track, a license or a custom request go to the person who made it.',
+      'Every beat here is written, mixed and licensed by me. There is no marketplace in between. If you have a question about a track, a license or an idea for a custom beat, write to me and I will answer it myself.',
 
     footer_copyright_text: 'All instrumentals are owned by prod.dil0 and licensed, not sold.',
     footer_orders_label: 'Find an order',

@@ -23,6 +23,8 @@ function setting(key: string, fallback: string): string {
   }
 }
 
+const DEFAULT_HERO = '/photos/console-1200.webp';
+
 interface PageMeta {
   status: number;
   title: string;
@@ -33,7 +35,8 @@ interface PageMeta {
   noindex: boolean;
   /** The admin does not use the public store data. */
   isApp?: boolean;
-  home?: boolean;
+  /** The largest picture on the page and its sizes. Same sizes as in the component, or it would load twice. */
+  picture?: [url: string, sizes: string];
   jsonLd: unknown[];
 }
 
@@ -53,7 +56,7 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
     title: `${brand} | Beats, licensing and mixing`,
     description,
     canonical: `${base}${pathname}`,
-    image: `${base}/art/og.jpg`,
+    image: `${base}/photos/og.jpg`,
     type: 'website',
     noindex: false,
     jsonLd: [],
@@ -65,7 +68,7 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
 
   if (clean === '/') {
     return page({
-      home: true,
+      picture: [setting('hero_image_url', DEFAULT_HERO), '(min-aspect-ratio: 16/9) 100vw, 178vh'], // Hero.tsx
       canonical: `${base}/`,
       jsonLd: [
         { '@context': 'https://schema.org', '@type': 'WebSite', name: brand, url: `${base}/` },
@@ -73,9 +76,10 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
       ],
     });
   }
-  if (clean === '/licenses') {
+  if (clean === '/licenses' || clean === '/licensing') {
     return page({
       title: `Beat licenses compared | ${brand}`,
+      canonical: `${base}/licenses`,
       description: `What a Basic Lease ($${prices.low.toFixed(2)}) and an Exclusive Lease ($${prices.high.toFixed(2)}) include: files, streams, sales, videos, credit and publishing.`,
     });
   }
@@ -98,6 +102,7 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
         description: text,
         canonical: url,
         image,
+        picture: [beat.cover_url, '(min-width:1024px) 42vw, 94vw'], // BeatPage.tsx
         type: 'music.song',
         jsonLd: [
           {
@@ -149,6 +154,13 @@ export function resolvePageMeta(pathname: string, base: string): PageMeta {
   return page({ status: 404, title: `Page not found | ${brand}`, noindex: true, canonical: null });
 }
 
+function picturePreload([url, sizes]: [string, string]): string {
+  const src = escapeAttr(url);
+  const small = src.replace('-1200.webp', '-600.webp');
+  const set = url.endsWith('-1200.webp') ? ` imagesrcset="${small} 600w, ${src} 1200w" imagesizes="${sizes}"` : '';
+  return `<link rel="preload" as="image" href="${url.endsWith('-1200.webp') ? small : src}"${set} fetchpriority="high" />`;
+}
+
 export function renderHtml(template: string, meta: PageMeta, nonce = ''): string {
   const tags = [
     `<title>${escapeAttr(meta.title)}</title>`,
@@ -167,14 +179,11 @@ export function renderHtml(template: string, meta: PageMeta, nonce = ''): string
     `<meta name="twitter:card" content="summary_large_image" />`,
     // The page needs both answers before it can draw, so they start loading together with the scripts.
     ...(meta.isApp ? [] : ['/api/config', '/api/beats'].map((url) => `<link rel="preload" href="${url}" as="fetch" crossorigin="anonymous" />`)),
-    // The hero picture is the largest thing on the home page. Same sizes as in Hero.tsx, or it would load twice.
-    meta.home && !setting('hero_image_url', '')
-      ? `<link rel="preload" as="image" href="/art/emblem-1200.webp" imagesrcset="/art/emblem-600.webp 760w, /art/emblem-1200.webp 1400w" imagesizes="(min-width:1024px) 58vw, 90vw" fetchpriority="high" />`
-      : '',
+    meta.picture ? picturePreload(meta.picture) : '',
     ...meta.jsonLd.map((d) => `<script type="application/ld+json">${JSON.stringify(d).replace(/</g, '\\u003c')}</script>`),
   ].filter(Boolean);
   // Paint the saved background immediately so a customised theme does not flash the default one.
-  const bg = setting('bg_color', '#080808');
+  const bg = setting('bg_color', '#040D09');
   const themed = /^#[0-9a-f]{3,8}$/i.test(bg) ? template.replace('<html lang="en"', `<html lang="en" style="background:${bg}"`) : template;
   return themed.replace(/<!--meta-start-->[\s\S]*<!--meta-end-->/, () => tags.join('\n    '));
 }
@@ -182,9 +191,10 @@ export function renderHtml(template: string, meta: PageMeta, nonce = ''): string
 export function seoRoutes(): express.Router {
   const router = express.Router();
 
+  // The admin is not listed here, because this file is public. Its page carries noindex instead.
   router.get('/robots.txt', (req, res) => {
     res.type('text/plain').send(
-      ['User-agent: *', 'Disallow: /studio-admin', 'Disallow: /admin', 'Disallow: /orders', 'Disallow: /cart', 'Disallow: /favorites', 'Disallow: /api/', '', `Sitemap: ${getBaseUrl(req)}/sitemap.xml`, ''].join('\n'),
+      ['User-agent: *', 'Disallow: /orders', 'Disallow: /cart', 'Disallow: /favorites', 'Disallow: /api/', '', `Sitemap: ${getBaseUrl(req)}/sitemap.xml`, ''].join('\n'),
     );
   });
 
@@ -223,7 +233,7 @@ export function seoRoutes(): express.Router {
       res.type('image/jpeg').setHeader('Cache-Control', 'public, max-age=86400');
       res.send(image);
     } catch {
-      res.redirect(302, '/art/og.jpg');
+      res.redirect(302, '/photos/og.jpg');
     }
   });
 

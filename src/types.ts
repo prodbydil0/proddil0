@@ -208,7 +208,7 @@ export interface EmailDeliveryLog {
 }
 
 export interface ThemePreset {
-  id: 'obsidian_signal' | 'forest_emerald' | 'velvet_rose' | 'rose_emerald_reverse' | 'obsidian_classic';
+  id: 'obsidian_signal' | 'obsidian_emerald' | 'forest_emerald' | 'velvet_rose' | 'rose_emerald_reverse' | 'obsidian_classic';
   label: string;
   bg_color: string;
   surface_color: string;
@@ -222,18 +222,6 @@ export interface ThemePreset {
 
 export const THEME_PRESETS: ThemePreset[] = [
   {
-    id: 'obsidian_signal',
-    label: 'Obsidian & Electric Lime',
-    bg_color: '#080808',
-    surface_color: '#101010',
-    surface_alt_color: '#191919',
-    accent_color: '#C8FF00',
-    secondary_accent_color: '#B31220',
-    text_color: '#F2F2EF',
-    muted_text_color: '#969696',
-    border_color: '#292929',
-  },
-  {
     id: 'forest_emerald',
     label: 'Forest Emerald & Rose',
     bg_color: '#040D09',
@@ -244,6 +232,30 @@ export const THEME_PRESETS: ThemePreset[] = [
     text_color: '#F3F7F4',
     muted_text_color: '#9DB3A6',
     border_color: '#17382A',
+  },
+  {
+    id: 'obsidian_emerald',
+    label: 'Obsidian & Emerald',
+    bg_color: '#030303',
+    surface_color: '#0B0B0C',
+    surface_alt_color: '#151517',
+    accent_color: '#10B981',
+    secondary_accent_color: '#34D399',
+    text_color: '#F4F5F4',
+    muted_text_color: '#A1A1AA',
+    border_color: '#222225',
+  },
+  {
+    id: 'obsidian_signal',
+    label: 'Obsidian & Electric Lime',
+    bg_color: '#080808',
+    surface_color: '#101010',
+    surface_alt_color: '#191919',
+    accent_color: '#C8FF00',
+    secondary_accent_color: '#B31220',
+    text_color: '#F2F2EF',
+    muted_text_color: '#969696',
+    border_color: '#292929',
   },
   {
     id: 'velvet_rose',
@@ -358,7 +370,6 @@ export interface PublicSiteConfig {
   instagram_url: string;
   youtube_url: string;
   telegram_url: string;
-  show_hero_3d: string;
   show_about_section: string;
   about_headline: string;
   about_text: string;
@@ -380,14 +391,27 @@ export interface VisitorLocation {
   country_name: string;
   city: string;
   region: string;
-  latitude: number | null;
-  longitude: number | null;
   page_path: string;
   device_type: 'mobile' | 'tablet' | 'desktop';
   visit_count: number;
   first_seen_at: string;
   last_seen_at: string;
   is_active: boolean;
+}
+
+/** One pin on the map. Visitors of the same town share it. */
+export interface VisitorPlace {
+  id: string;
+  country_code: string;
+  country_name: string;
+  city: string;
+  latitude: number;
+  longitude: number;
+  visitors: number;
+  active_now: number;
+  last_seen_at: string;
+  /** Only the country is known, so the pin sits in its middle. */
+  approximate: boolean;
 }
 
 export interface VisitorCountryStat {
@@ -400,13 +424,16 @@ export interface VisitorCountryStat {
 
 export interface VisitorAnalyticsResponse {
   range: '24h' | '7d' | '30d' | 'all';
+  generatedAt: string;
   summary: {
     activeNow: number;
     totalVisitors: number;
     totalPageViews: number;
     countriesCount: number;
+    /** Visitors whose country could not be worked out. */
+    unknownLocation: number;
   };
   countries: VisitorCountryStat[];
   visitors: VisitorLocation[];
-  mapPoints: VisitorLocation[];
+  mapPoints: VisitorPlace[];
 }

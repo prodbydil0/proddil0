@@ -8,19 +8,21 @@ const NAMED = ['licenses', 'services', 'orders', 'cart', 'favorites'];
 function toHash(url: string): string {
   const { pathname, searchParams } = new URL(url, 'http://x');
   const [, first = '', second = ''] = pathname.split('/');
+  if (!first && searchParams.get('beat')) return `track-${searchParams.get('beat')}`;
   if (first === 'beat') return `beat-${second}`;
   if (first === 'orders' && second) return 'order-sample';
   if (first === 'vault') return 'vault-sample';
   if (first === 'studio-admin' || first === 'admin') return `studio-${searchParams.get('tab') || 'overview'}`;
-  return NAMED.includes(first) ? first : '';
+  return NAMED.includes(first) ? first : __STUDIO__ ? 'store' : '';
 }
 function fromHash(): string {
   const h = window.location.hash.slice(1);
   if (h.startsWith('beat-')) return `/beat/${h.slice(5)}`;
-  if (h.startsWith('studio-')) return `/studio-admin?tab=${h.slice(7)}`;
+  if (h.startsWith('track-')) return `/?beat=${h.slice(6)}`;
+  if (__STUDIO__ && h.startsWith('studio-')) return `/studio-admin?tab=${h.slice(7)}`;
   if (h === 'order-sample') return '/orders/sample?token=sample';
   if (h === 'vault-sample') return '/vault/sample';
-  return NAMED.includes(h) ? `/${h}` : '/';
+  return NAMED.includes(h) ? `/${h}` : __STUDIO__ && h !== 'embed' && h !== 'store' ? '/studio-admin?tab=overview' : '/';
 }
 
 let url = fromHash();

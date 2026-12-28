@@ -10,12 +10,22 @@ import { A, Cover, Field } from '../components/ui';
 import { AUDIO_ACCEPT } from './Services';
 import { Message } from './Message';
 
+interface OrderItem {
+  id: string;
+  title: string;
+  bpm: number;
+  musical_key: string;
+  cover_url: string;
+  license_name: string;
+  price_usd: number;
+  download: { mp3_url: string; wav_url: string; zip_url: string; expires_at: string; download_count: number; max_downloads: number } | null;
+}
 interface OrderView {
   accessToken: string;
   order: Order & { beat_slug?: string; beat_bpm?: number; beat_key?: string; service_name?: string; needs_review: boolean };
   receipt: { receipt_number?: string } | null;
   emailReceipt: { status: string; recipient_email?: string } | null;
-  entitlement: { mp3_url: string; wav_url: string; zip_url: string; expires_at: string; download_count: number; max_downloads: number } | null;
+  items: OrderItem[];
   serviceProject: (ServiceProject & { has_deliverable: boolean }) | null;
   uploads: CustomerUpload[];
   supportEmail: string;
@@ -71,7 +81,7 @@ function Lookup({ number }: { number: string }) {
 const HEADLINES: Record<string, string> = {
   pending: 'Waiting for payment',
   review: 'Your payment is being checked',
-  paid: 'Paid. It’s yours.',
+  paid: 'Thank you. It’s paid.',
   partially_refunded: 'Partly refunded',
   refunded: 'Refunded',
   cancelled: 'Cancelled',
@@ -105,7 +115,7 @@ function OrderDetail({ number, token }: { number: string; token: string }) {
     );
   }
 
-  const { order, serviceProject, uploads, entitlement, supportEmail } = data;
+  const { order, serviceProject, uploads, items, supportEmail } = data;
   const fulfilled = order.payment_status === 'paid' || order.payment_status === 'partially_refunded';
   const link = (file: string) => `/api/orders/${encodeURIComponent(order.order_number)}/${file}?token=${encodeURIComponent(access)}`;
   const reported = order.payment_status === 'pending' && order.customer_reported_at;
@@ -120,7 +130,7 @@ function OrderDetail({ number, token }: { number: string; token: string }) {
 
       <div className="grid gap-12 lg:gap-20 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] pt-10">
         <div className="min-w-0 grid gap-12 content-start">
-          {order.item_type === 'beat_license' && fulfilled && <Downloads view={data} number={order.order_number} access={access} refresh={refresh} />}
+          {order.item_type === 'beat_license' && fulfilled && <Downloads items={items} license={(id) => `${link('license.pdf')}&item=${encodeURIComponent(id)}`} number={order.order_number} access={access} refresh={refresh} />}
           {serviceProject && <Project project={serviceProject} uploads={uploads} order={order} access={access} refresh={refresh} deliverable={link('deliverable')} />}
           {!fulfilled && order.item_type === 'beat_license' && order.payment_status === 'pending' && (
             <section>
@@ -131,26 +141,29 @@ function OrderDetail({ number, token }: { number: string; token: string }) {
         </div>
 
         <aside className="min-w-0">
-          <div className="flex items-center gap-4">
-            {order.beat_cover_url && <Cover url={order.beat_cover_url} title={order.beat_title} sizes="88px" className="w-[88px]" />}
-            <div className="min-w-0">
-              <p className="display text-[1.5rem] leading-[1.15] break-words">{order.beat_title || order.service_name}</p>
-              <p className="text-muted">{order.license_name || 'Service'}</p>
-            </div>
-          </div>
-          <dl className="num mt-6 border-t border-line">
+          <h2 className="title text-[1.0625rem]">{items.length > 1 ? `${items.length} beats` : 'Your order'}</h2>
+          <ul className="mt-3">
+            {(items.length ? items : [{ id: 'service', title: order.service_name || 'Service', license_name: '', cover_url: '', price_usd: order.subtotal_usd }]).map((i) => (
+              <li key={i.id} className="flex items-center gap-3.5 py-3">
+                {i.cover_url && <Cover url={i.cover_url} title={i.title} sizes="56px" className="w-14 rounded-[10px]" />}
+                <div className="min-w-0 flex-1"><p className="title text-[0.9375rem] break-words">{i.title}</p>{i.license_name && <p className="text-sm text-muted">{i.license_name}</p>}</div>
+                <span className="num">{money(i.price_usd)}</span>
+              </li>
+            ))}
+          </ul>
+          <dl className="num mt-3 border-t border-line">
             {order.discount_usd > 0 && <Row label={`Discount ${order.discount_code || ''}`} value={`-${money(order.discount_usd)}`} />}
             <Row label="Total" value={`${money(order.total_usd)} ${order.currency}`} />
             {Boolean(order.refunded_usd) && <Row label="Refunded" value={money(order.refunded_usd!)} />}
             {order.paid_at && <Row label="Paid" value={longDate(order.paid_at)} />}
             {order.paypal_capture_id && <Row label="PayPal transaction" value={order.paypal_capture_id} />}
-            <Row label="Licensed to" value={order.customer_name} />
+            <Row label={serviceProject ? 'Customer' : 'Licensed to'} value={order.customer_name} />
             <Row label="Email" value={order.customer_email} />
           </dl>
           {fulfilled && (
             <div className="mt-6 flex flex-wrap gap-3">
-              {order.item_type === 'beat_license' && <a href={link('license.pdf')} className="btn btn-line"><FileText size={18} /> License PDF</a>}
               <a href={link('receipt.pdf')} className="btn btn-line"><FileText size={18} /> Receipt PDF</a>
+              {order.item_type === 'beat_license' && <a href={link('receipt.html')} target="_blank" rel="noopener" className="btn btn-line">View receipt</a>}
             </div>
           )}
           <p className="mt-8 text-muted">Something wrong? Write to <a className="link text-ink" href={`mailto:${supportEmail}?subject=${encodeURIComponent(`Order ${order.order_number}`)}`}>{supportEmail}</a>.</p>
@@ -179,11 +192,12 @@ function Explanation({ order, email, supportEmail }: { order: OrderView['order']
   return <p role="status" className="mt-3 text-lg prose-measure">{text}</p>;
 }
 
-function Downloads({ view, number, access, refresh }: { view: OrderView; number: string; access: string; refresh: () => void }) {
-  const { entitlement } = view;
+function Downloads({ items, license, number, access, refresh }: { items: OrderItem[]; license: (itemId: string) => string; number: string; access: string; refresh: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const expired = !entitlement || new Date(entitlement.expires_at) < new Date() || entitlement.download_count >= entitlement.max_downloads;
+  const open = (i: OrderItem) => Boolean(i.download && new Date(i.download.expires_at) > new Date() && i.download.download_count < i.download.max_downloads);
+  const anyClosed = items.some((i) => !open(i));
+  const first = items.find(open)?.download;
   const renew = async () => {
     setBusy(true);
     setError('');
@@ -197,24 +211,32 @@ function Downloads({ view, number, access, refresh }: { view: OrderView; number:
   };
   return (
     <section>
-      <h2 className="font-semibold text-xl">Your files</h2>
-      {expired ? (
-        <p className="mt-3 text-muted">These download links have run out. Your license has not.</p>
-      ) : (
-        <ul className="mt-4 border-t border-line">
-          {([['MP3', 'Untagged, ready to write to', entitlement!.mp3_url], ['WAV', 'Untagged master for recording and release', entitlement!.wav_url], ['ZIP', 'The complete package for this license', entitlement!.zip_url]] as const).map(([name, note, url]) => (
-            <li key={name} className="flex items-center gap-5 py-4 border-b border-line">
-              <span className="display text-[1.75rem] w-16">{name}</span>
-              <span className="flex-1 text-muted">{note}</span>
-              <a href={url} className="btn btn-primary" aria-label={`Download ${name}`}><Download size={18} /><span className="max-sm:hidden">Download</span></a>
-            </li>
-          ))}
-        </ul>
-      )}
+      <h2 className="title text-[1.25rem]">Your files</h2>
+      <ul className="mt-5 grid gap-5">
+        {items.map((i) => (
+          <li key={i.id} className="card p-4 sm:p-5">
+            <div className="flex items-center gap-4">
+              <Cover url={i.cover_url} sizes="72px" className="w-[72px] rounded-[10px]" />
+              <div className="min-w-0 flex-1">
+                <h3 className="title text-[1.0625rem] break-words">{i.title}</h3>
+                <p className="num text-sm text-muted">{i.bpm} BPM · {i.musical_key}</p>
+                <p className="text-sm text-muted">{i.license_name}</p>
+              </div>
+            </div>
+            <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {open(i) && ([['MP3', i.download!.mp3_url], ['WAV', i.download!.wav_url], ['ZIP', i.download!.zip_url]] as const).map(([name, url]) => (
+                <a key={name} href={url} className="btn btn-primary" aria-label={`Download ${name} of ${i.title}`}><Download size={17} />{name === 'ZIP' ? 'Everything' : name}</a>
+              ))}
+              <a href={license(i.id)} className="btn btn-line" aria-label={`License agreement for ${i.title}`}><FileText size={17} />License</a>
+            </div>
+            {open(i) ? <p className="mt-3 text-sm text-muted">Everything is a ZIP with the untagged MP3, WAV and stems.</p> : <p className="mt-3 text-muted">These download links have run out. Your license has not.</p>}
+          </li>
+        ))}
+      </ul>
       {error && <p role="alert" className="notice notice-bad mt-4">{error}</p>}
       <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
-        {!expired && <p className="num text-sm text-muted">Links work until {longDate(entitlement!.expires_at)}, {entitlement!.max_downloads - entitlement!.download_count} downloads left.</p>}
-        <button type="button" className={expired ? 'btn btn-primary' : 'btn btn-quiet text-sm'} disabled={busy} onClick={renew}>{busy ? 'Creating links' : 'Create new links'}</button>
+        {first && <p className="text-sm text-muted">Links work until {longDate(first.expires_at)}, up to {first.max_downloads} downloads per beat.</p>}
+        <button type="button" className={anyClosed ? 'btn btn-primary' : 'btn btn-quiet text-sm'} disabled={busy} onClick={renew}>{busy ? 'Creating links' : 'Create new links'}</button>
       </div>
     </section>
   );

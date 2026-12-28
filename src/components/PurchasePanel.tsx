@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
-import type { Beat, LicenseConfig } from '../types';
+import type { Beat } from '../types';
 import { api, ApiError } from '../lib/api';
-import { closeCheckout, openCheckout, usePurchase, type Purchase } from '../lib/checkout';
-import { cart, checkoutSession, putInCart, removeFromCart, useStore } from '../lib/store';
+import { buyNow, closeCheckout, openCart, openLicense, usePurchase, type Line, type Purchase } from '../lib/checkout';
+import { cart, checkoutSession, promo, putInCart, removeFromCart, useStore } from '../lib/store';
 import { money } from '../lib/format';
 import { navigate } from '../lib/router';
 import { A, Cover, Field, Sheet } from './ui';
+import { useAsync } from '../lib/useAsync';
+import { CartView, PromoField, Totals, useQuote, type Quote } from './CartView';
 import { Files } from './Licenses';
 import { PayPalButtons } from './PayPalButtons';
 
@@ -36,8 +38,8 @@ function BeatSummary({ beat }: { beat: Beat }) {
     <div className="flex items-center gap-4">
       <Cover url={beat.cover_url} title={beat.title} sizes="72px" className="w-[72px]" />
       <div className="min-w-0">
-        <p className="display text-[1.5rem] leading-[1.15] truncate">{beat.title}</p>
-        <p className="num text-muted">{beat.bpm} BPM, {beat.musical_key}</p>
+        <p className="title text-[1.125rem] truncate">{beat.title}</p>
+        <p className="num text-sm text-muted">{beat.bpm} BPM · {beat.musical_key}</p>
       </div>
     </div>
   );
@@ -51,12 +53,12 @@ function Choose({ beat }: { beat: Beat }) {
     <div>
       <BeatSummary beat={beat} />
       {beat.is_reserved && <p className="notice mt-6" role="status">Another artist is checking out an exclusive license for this beat. If they do not finish, it opens again within 15 minutes.</p>}
-      <div className="mt-8 grid gap-10">
+      <div className="mt-7 grid gap-5">
         {licenses.map((l) => (
-          <section key={l.slug} className="border-t border-line pt-6">
+          <section key={l.slug} className={`card p-5 sm:p-6 bg-bg! ${l.slug === 'exclusive_lease' ? 'border-accent-2/50!' : ''}`}>
             <div className="flex items-baseline justify-between gap-4">
-              <h3 className="font-semibold text-xl">{l.name}</h3>
-              <p className="num text-xl font-semibold">{money(l.price_usd)}</p>
+              <h3 className="title text-[1.125rem]">{l.name}</h3>
+              <p className={`num text-xl ${l.slug === 'exclusive_lease' ? 'text-accent-2' : 'text-accent'}`}>{money(l.price_usd)}</p>
             </div>
             <p className="text-muted mt-0.5">{l.slug === 'exclusive_lease' ? site.exclusive_badge_text : site.basic_badge_text}</p>
             <Files license={l} />
@@ -66,7 +68,7 @@ function Choose({ beat }: { beat: Beat }) {
               <li>{l.terms.license_term_years}</li>
             </ul>
             <div className="mt-5 flex flex-wrap gap-3">
-              <button type="button" className="btn btn-primary" disabled={beat.is_reserved} onClick={() => openCheckout({ kind: 'beat', beat, license: l.slug })}>Buy {l.name}</button>
+              <button type="button" className="btn btn-primary" disabled={beat.is_reserved} onClick={() => buyNow(beat, l.slug)}>Buy {l.name}</button>
               <button type="button" className="btn btn-line" onClick={() => (saved === l.slug ? removeFromCart(beat.id) : putInCart({ beatId: beat.id, license: l.slug }))}>
                 {saved === l.slug ? 'Remove from cart' : 'Add to cart'}
               </button>
@@ -74,7 +76,7 @@ function Choose({ beat }: { beat: Beat }) {
           </section>
         ))}
       </div>
-      <p className="mt-10 text-muted">All terms side by side: <A href="/licenses" onClick={closeCheckout} className="link text-ink">compare licenses</A>.</p>
+      <p className="mt-6 text-muted">All terms side by side: <A href="/licenses" onClick={closeCheckout} className="link text-ink">compare licenses</A>.</p>
     </div>
   );
 }
@@ -110,17 +112,19 @@ function PaymentNotice({ order }: { order: CreatedOrder }) {
   );
 }
 
-function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }> }) {
+function Checkout({ purchase }: { purchase: Extract<Purchase, { kind: 'beats' | 'service' }> }) {
   const { site, licenses, reload } = useStore();
-  const license: LicenseConfig | undefined = purchase.kind === 'beat' ? licenses.find((l) => l.slug === purchase.license) : undefined;
-  const price = purchase.kind === 'beat' ? license!.price_usd : purchase.service.price_usd;
-  const target = purchase.kind === 'beat' ? purchase.license : purchase.service.slug;
+  const lines: Line[] = purchase.kind === 'beats' ? purchase.lines : [];
+  const priceOf = (slug: string) => licenses.find((l) => l.slug === slug)!;
+  const price = purchase.kind === 'beats' ? lines.reduce((sum, l) => sum + priceOf(l.license).price_usd, 0) : purchase.service.price_usd;
+  const names = [...new Set(lines.map((l) => priceOf(l.license).name))];
 
   const [contact, setContact] = useState(savedContact);
   const [accepted, setAccepted] = useState(false);
-  const [code, setCode] = useState('');
-  const [discount, setDiscount] = useState<{ code: string; discountUsd: number; totalUsd: number } | null>(null);
-  const [codeError, setCodeError] = useState('');
+  const code = promo.use();
+  const cartQuote = useQuote(lines.map((l) => l.license), site.discounts_enabled && purchase.kind === 'beats');
+  const serviceQuote = useServiceQuote(purchase.kind === 'service' && site.discounts_enabled ? purchase.service.slug : '');
+  const { quote: discount, error: codeError } = purchase.kind === 'beats' ? cartQuote : serviceQuote;
   const [order, setOrder] = useState<CreatedOrder | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState('');
@@ -145,16 +149,6 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
     if (error) alert.current?.scrollIntoView({ block: 'nearest' });
   }, [error]);
 
-  const applyCode = async () => {
-    setCodeError('');
-    try {
-      setDiscount(await api('/api/checkout/discount', { body: { code, target } }));
-    } catch (err) {
-      setDiscount(null);
-      setCodeError((err as Error).message);
-    }
-  };
-
   const createOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -171,9 +165,9 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
           customerEmail: contact.email.trim(),
           sessionToken: checkoutSession(),
           acceptedTerms: accepted,
-          ...(discount ? { discountCode: discount.code } : {}),
-          ...(purchase.kind === 'beat'
-            ? { itemType: 'beat_license', beatId: purchase.beat.id, licenseSlug: purchase.license }
+          ...(discount && code ? { discountCode: discount.code } : {}),
+          ...(purchase.kind === 'beats'
+            ? { itemType: 'beat_license', items: lines.map((l) => ({ beatId: l.beat.id, licenseSlug: l.license })) }
             : { itemType: 'service', serviceSlug: purchase.service.slug, serviceDetails: purchase.details }),
         },
       });
@@ -201,16 +195,24 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
 
   return (
     <div>
-      {purchase.kind === 'beat' ? (
-        <BeatSummary beat={purchase.beat} />
+      {purchase.kind === 'service' ? (
+        <p className="title text-[1.375rem]">{purchase.service.name}</p>
+      ) : lines.length === 1 ? (
+        <BeatSummary beat={lines[0].beat} />
       ) : (
-        <p className="display text-[1.75rem] leading-tight">{purchase.service.name}</p>
+        <ul className="grid gap-2.5">
+          {lines.map((l) => (
+            <li key={l.beat.id} className="flex items-center gap-3.5">
+              <Cover url={l.beat.cover_url} sizes="44px" className="w-11 rounded-[8px]" />
+              <span className="min-w-0 flex-1"><span className="title block truncate text-[0.9375rem]">{l.beat.title}</span><span className="text-sm text-muted">{priceOf(l.license).name}</span></span>
+              <span className="num">{money(priceOf(l.license).price_usd)}</span>
+            </li>
+          ))}
+        </ul>
       )}
-      <dl className="num mt-6 border-y border-line py-4 grid gap-1.5">
-        <div className="flex justify-between gap-4"><dt>{purchase.kind === 'beat' ? license!.name : 'Service'}</dt><dd>{money(price)}</dd></div>
-        {off > 0 && <div className="flex justify-between gap-4 text-accent"><dt>Discount {order ? '' : discount?.code}</dt><dd>-{money(off)}</dd></div>}
-        <div className="flex justify-between gap-4 font-semibold text-xl"><dt>Total</dt><dd>{money(total)} USD</dd></div>
-      </dl>
+      <div className="mt-6 border-y border-line py-4">
+        <Totals rows={[[purchase.kind === 'service' ? 'Service' : lines.length === 1 ? names[0] : 'Subtotal', price]]} discount={off} code={order ? '' : discount?.code} total={total} />
+      </div>
 
       <div ref={alert}>{error && <p role="alert" className="notice notice-bad mt-6">{error.message}</p>}</div>
 
@@ -222,21 +224,12 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
           <Field label="Email" hint="Your receipt and download links go here." error={error?.field === 'customerEmail' ? error.message : undefined}>
             <input className="input" type="email" autoComplete="email" inputMode="email" required maxLength={180} value={contact.email} onChange={(e) => setContact({ ...contact, email: e.target.value })} />
           </Field>
-          {site.discounts_enabled && (
-            <div className="flex items-start gap-3">
-              <div className="flex-1">
-                <Field label="Discount code (optional)" error={codeError}>
-                  <input className="input uppercase" autoComplete="off" value={code} onChange={(e) => { setCode(e.target.value); setDiscount(null); setCodeError(''); }} />
-                </Field>
-              </div>
-              <button type="button" className="btn btn-line mt-[1.85rem]" disabled={!code.trim() || Boolean(discount)} onClick={applyCode}>{discount ? 'Applied' : 'Apply'}</button>
-            </div>
-          )}
+          {site.discounts_enabled && <PromoField quote={discount} error={codeError} />}
           <label className="flex items-start gap-3 py-1">
             <input type="checkbox" required checked={accepted} onChange={(e) => setAccepted(e.target.checked)} className="w-6 h-6 flex-none accent-[var(--accent)]" />
             <span>
-              {purchase.kind === 'beat' ? (
-                <>I have read the <a href="/licenses" target="_blank" rel="noopener" className="link">{license!.name} terms</a> and agree to them.</>
+              {purchase.kind === 'beats' ? (
+                <>I have read the <a href="/licenses" target="_blank" rel="noopener" className="link">{names.join(' and ')} terms</a> and agree to them.</>
               ) : (
                 'I agree to the delivery, revision and publishing terms shown for this service.'
               )}
@@ -248,8 +241,8 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
       ) : (
         <div className="mt-7">
           <p className="num text-muted">Order <strong className="text-ink font-semibold">{order.orderNumber}</strong></p>
-          {purchase.kind === 'beat' && purchase.license === 'exclusive_lease' && (
-            <p className="mt-2">This beat is held for you for 15 minutes. Nobody else can license it while you pay.</p>
+          {lines.some((l) => l.license === 'exclusive_lease') && (
+            <p className="mt-2">{lines.length === 1 ? 'This beat is' : 'Your exclusive beats are'} held for you for 15 minutes. Nobody else can license {lines.length === 1 ? 'it' : 'them'} while you pay.</p>
           )}
           <div className="mt-5">
             <PayPalButtons
@@ -261,7 +254,8 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
               onError={(message) => setError(message ? { message } : null)}
               onDone={() => {
                 paid.current = true;
-                if (purchase.kind === 'beat') removeFromCart(purchase.beat.id);
+                lines.forEach((l) => removeFromCart(l.beat.id));
+                promo.set('');
                 closeCheckout();
                 navigate(`/orders/${order.orderNumber}?token=${encodeURIComponent(order.accessToken)}`);
                 void reload();
@@ -276,18 +270,25 @@ function Checkout({ purchase }: { purchase: Exclude<Purchase, { kind: 'choose' }
   );
 }
 
+function useServiceQuote(slug: string) {
+  const code = promo.use();
+  const { data, error } = useAsync<Quote | null>(() => (code && slug ? api<Quote>('/api/checkout/discount', { body: { code, target: slug } }) : Promise.resolve(null)), [code, slug]);
+  return { quote: code && slug && !error ? data : null, error: code && slug ? error?.message || '' : '' };
+}
+
+const TITLES = { choose: 'Choose a license', cart: 'Your cart', beats: 'Checkout', service: 'Checkout' };
+
 export function PurchasePanel() {
   const purchase = usePurchase();
   if (!purchase) return null;
-  const title = purchase.kind === 'choose' ? 'Choose a license' : 'Checkout';
   return (
-    <Sheet open onClose={closeCheckout} title={title}>
-      {purchase.kind === 'beat' && (
-        <button type="button" className="btn btn-quiet -mt-3 mb-4 no-underline text-muted hover:text-ink" onClick={() => openCheckout({ kind: 'choose', beat: purchase.beat })}>
-          <ArrowLeft size={18} /> Licenses
+    <Sheet open onClose={closeCheckout} title={TITLES[purchase.kind]}>
+      {purchase.kind === 'beats' && (
+        <button type="button" className="btn btn-quiet no-underline -mt-3 mb-4 text-muted hover:text-ink" onClick={() => (purchase.from === 'cart' ? openCart() : openLicense(purchase.lines[0].beat))}>
+          <ArrowLeft size={18} /> {purchase.from === 'cart' ? 'Cart' : 'Licenses'}
         </button>
       )}
-      {purchase.kind === 'choose' ? <Choose beat={purchase.beat} /> : <Checkout key={purchase.kind === 'beat' ? purchase.license : purchase.service.slug} purchase={purchase} />}
+      {purchase.kind === 'choose' ? <Choose beat={purchase.beat} /> : purchase.kind === 'cart' ? <CartView /> : <Checkout key={purchase.kind} purchase={purchase} />}
     </Sheet>
   );
 }

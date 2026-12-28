@@ -32,16 +32,16 @@ export function LicenseComparison({ full = false }: { full?: boolean }) {
   return (
     <div>
       {/* Phones: one license after the other. */}
-      <div className="lg:hidden grid gap-14">
+      <div className="lg:hidden grid gap-6">
         {licenses.map((l) => (
-          <article key={l.slug}>
-            <Heading className="display text-[length:var(--step-2)]">{l.name}</Heading>
-            <p className="num text-2xl mt-2">{money(l.price_usd)} <span className="text-base opacity-70">USD</span></p>
+          <article key={l.slug} className={`card p-6 ${l.slug === 'exclusive_lease' ? 'border-accent-2/45!' : ''}`}>
+            <Heading className="title text-[1.5rem]">{l.name}</Heading>
+            <p className={`num text-2xl mt-2 ${l.slug === 'exclusive_lease' ? 'text-accent-2' : 'text-accent'}`}>{money(l.price_usd)} <span className="text-base text-muted">USD</span></p>
             <p className="mt-1 font-medium">{badge(l, site.basic_badge_text, site.exclusive_badge_text)}</p>
             <Files license={l} />
-            <dl className="mt-6 border-t border-current/25">
+            <dl className="mt-6 border-t border-line">
               {rows.filter(([k]) => l.terms[k]).map(([key, label]) => (
-                <div key={key} className="py-3.5 border-b border-current/25">
+                <div key={key} className="py-3.5 border-b border-line">
                   <dt className="text-sm opacity-70">{label}</dt>
                   <dd className="mt-0.5">{l.terms[key]}</dd>
                 </div>
@@ -59,21 +59,21 @@ export function LicenseComparison({ full = false }: { full?: boolean }) {
             <td />
             {licenses.map((l) => (
               <th key={l.slug} scope="col" className="font-normal pb-8 pr-10">
-                <span className="display block text-[length:var(--step-2)]">{l.name}</span>
-                <span className="num block text-3xl mt-3">{money(l.price_usd)} <span className="text-base opacity-70">USD</span></span>
+                <span className="title block text-[1.5rem]">{l.name}</span>
+                <span className={`num block text-3xl mt-3 ${l.slug === 'exclusive_lease' ? 'text-accent-2' : 'text-accent'}`}>{money(l.price_usd)} <span className="text-base text-muted">USD</span></span>
                 <span className="block mt-1 font-medium">{badge(l, site.basic_badge_text, site.exclusive_badge_text)}</span>
               </th>
             ))}
           </tr>
         </thead>
         <tbody>
-          <tr className="align-top border-t border-current/25">
-            <th scope="row" className="py-5 pr-6 font-semibold">You receive</th>
+          <tr className="align-top border-t border-line">
+            <th scope="row" className="py-5 pr-6 font-medium text-muted">You receive</th>
             {licenses.map((l) => <td key={l.slug} className="py-5 pr-10"><Files license={l} flat /></td>)}
           </tr>
           {rows.map(([key, label]) => (
-            <tr key={key} className="align-top border-t border-current/25">
-              <th scope="row" className="py-5 pr-6 font-semibold">{label}</th>
+            <tr key={key} className="align-top border-t border-line">
+              <th scope="row" className="py-5 pr-6 font-medium text-muted">{label}</th>
               {licenses.map((l) => <td key={l.slug} className="py-5 pr-10 text-pretty">{l.terms[key] || 'Not applicable'}</td>)}
             </tr>
           ))}
@@ -87,7 +87,7 @@ export function Files({ license, flat = false }: { license: LicenseConfig; flat?
   return (
     <ul className={`grid gap-2 ${flat ? '' : 'mt-5'}`}>
       {license.included_files.map((f) => (
-        <li key={f} className="flex gap-2.5"><Check size={18} strokeWidth={2.25} className="flex-none mt-[3px]" />{f}</li>
+        <li key={f} className="flex gap-2.5"><Check size={18} strokeWidth={2.25} className="flex-none mt-[3px] text-accent" />{f}</li>
       ))}
     </ul>
   );

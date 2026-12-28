@@ -3,10 +3,16 @@
 ## 3.0.0
 
 ### New
-- Store redesigned around the music: first beat playable on the first screen, real waveforms, 3D emblem that reacts to the playing beat, new theme Obsidian & Electric Lime. The four themes from version 2 are still there.
+- The look of version 2 stays: Forest Emerald & Rose, the studio photo and FUTURISTIC UNDERGROUND. Around it: real waveforms, a featured rotation you can play from the first screen, five studio photos, larger type, calmer copy and animations made with CSS only. They stop for visitors who ask for less motion.
+- Two more themes: Obsidian & Emerald and Obsidian & Electric Lime.
 - A page and a shareable link for every beat, with artwork in link previews.
 - Player with queue, shuffle, repeat, keyboard seeking, phone lock-screen controls. Keeps playing between pages.
-- Search, filters and sorting that stay in the address. Favorites and a cart.
+- Search, filters and sorting that stay in the address. Favorites, grid or list, and a track drawer with its own address (`/?beat=name`).
+- One order for a whole cart, with a license PDF for every beat and one receipt.
+- Promo codes in the cart, with a minimum subtotal, end date, limited uses and pause.
+- Service customers can add their audio before they pay.
+- Launch check in the studio: what is set up and what is missing, without showing any key.
+- Top beats by plays, with sales and revenue.
 - PayPal Orders API with signed webhooks, refunds, partial refunds, declined cards and recovery of lost answers.
 - Clear flow for Hosted Buttons: the customer sends the transaction ID, the owner confirms, and refunds can be recorded by hand.
 - Private vaults with password, end date, downloads on or off, statistics and revoke.
@@ -24,7 +30,7 @@
 - Database backups copied only the main file and could miss the latest orders.
 - Whoever opened the admin first on a new public server could set its password.
 - Waveforms came from the beat's name, not its audio.
-- Visitors without a known location appeared on the map at 0°, 0°.
+- Visitors in the studio: the counters stopped at 500 visits, visitors with a known country but no city were missing from the map, visits with a long referrer were not counted, people who stayed on one page for five minutes dropped out of Online now, and visitors without a location sat on the map at 0°, 0°. The globe and the flat map were rebuilt, refresh every 10 seconds, and each country and visitor can be clicked.
 
 ### Changed
 - Node.js 22.12 or newer.
@@ -33,7 +39,7 @@
 - Price changes block an item in Hosted Button mode, because the button would charge the old price.
 
 ### No longer shown
-The small lines above headlines, the three hero numbers, the header button label and the button prefixes. The saved values stay in the database.
+The small lines above some headlines and the header button label. The saved values stay in the database.
 
 ### Removed
 - Packages that were not used, and the simulated payment outside of tests.

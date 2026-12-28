@@ -1,10 +1,11 @@
 import { useEffect, useRef } from 'react';
-import { ChevronDown, ChevronUp, Loader, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-react';
+import { AudioLines, ChevronDown, ChevronUp, Loader, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-react';
 import { cycleRepeat, next, play, previous, removeFromQueue, setExpanded, setShortcuts, setVolume, toggle, toggleMute, toggleShuffle, upcoming, usePlayer } from '../lib/player';
 import { clock } from '../lib/format';
 import { cart, useStore } from '../lib/store';
-import { openLicense } from '../lib/checkout';
-import { A, Cover, FavoriteButton, ShareButton, Sheet } from './ui';
+import { buyNow, openLicense } from '../lib/checkout';
+import { A, Cover, Equalizer, FavoriteButton, ShareButton, Sheet } from './ui';
+import { CartButton, openTrack } from './Catalog';
 import { Waveform } from './Waveform';
 
 function Time({ kind }: { kind: 'elapsed' | 'remaining' }) {
@@ -23,7 +24,7 @@ function Transport({ large = false }: { large?: boolean }) {
       <button type="button" className={`icon-btn text-ink ${large ? '' : 'hidden sm:inline-grid'}`} onClick={previous} aria-label="Previous track">
         <SkipBack size={large ? 26 : 19} fill="currentColor" strokeWidth={1.5} />
       </button>
-      <button type="button" onClick={() => void toggle()} aria-label={playing ? 'Pause' : 'Play'} className={`grid place-items-center rounded-full bg-accent text-on-accent ${large ? 'w-[76px] h-[76px]' : 'w-12 h-12'}`}>
+      <button type="button" onClick={() => void toggle()} aria-label={playing ? 'Pause' : 'Play'} data-on={playing} className={`play grid place-items-center rounded-full bg-accent text-on-accent ${large ? 'w-[76px] h-[76px]' : 'w-12 h-12'}`}>
         {buffering ? <Loader size={px} className="spin" /> : playing ? <Pause size={px} fill="currentColor" strokeWidth={0} /> : <Play size={px} fill="currentColor" strokeWidth={0} className="ml-0.5" />}
       </button>
       <button type="button" className="icon-btn text-ink" onClick={next} disabled={!many} aria-label="Next track">
@@ -70,6 +71,21 @@ function LicenseButton({ className = '' }: { className?: string }) {
     <button type="button" className={`btn btn-line ${className}`} onClick={() => { setExpanded(false); openLicense(beat); }}>
       {inCart ? 'In cart' : <>License <span className="num">${from.toFixed(2)}</span></>}
     </button>
+  );
+}
+
+/** License buttons for the beat that is playing. */
+function QuickBuy() {
+  const { beats, site } = useStore();
+  const id = usePlayer((s) => s.track?.id);
+  const beat = beats.find((b) => b.id === id);
+  if (!beat) return null;
+  return (
+    <div className="hidden md:flex items-center gap-2">
+      <button type="button" className="icon-btn" aria-label={`Waveform and details of ${beat.title}`} aria-haspopup="dialog" onClick={() => openTrack(beat.slug)}><AudioLines size={19} strokeWidth={1.75} /></button>
+      {beat.purchasable && !beat.is_reserved && <button type="button" className="btn btn-rose btn-sm max-xl:hidden" onClick={() => buyNow(beat, 'exclusive_lease')}>{site.exclusive_button_prefix}</button>}
+      <CartButton beat={beat} compact className="btn-sm" />
+    </div>
   );
 }
 
@@ -136,6 +152,8 @@ function NowPlaying() {
   );
 }
 
+const Playing = () => <Equalizer on={usePlayer((s) => s.playing)} className="max-sm:hidden" />;
+
 export function PlayerBar() {
   const track = usePlayer((s) => s.track);
   const error = usePlayer((s) => s.error);
@@ -157,16 +175,19 @@ export function PlayerBar() {
   if (!track) return null;
   return (
     <>
-      <section ref={ref} aria-label="Player" className="no-print fixed inset-x-0 bottom-0 z-50 bg-surface border-t border-line pb-[env(safe-area-inset-bottom)]">
+      <section ref={ref} aria-label="Player" className="no-print fixed inset-x-0 bottom-0 z-50 bg-surface border-t border-line pb-[env(safe-area-inset-bottom)] animate-[rise_.45s_var(--ease)]">
         <div className="lg:hidden px-0"><Waveform track={track} bars={110} className="h-5 opacity-90" /></div>
         <div className="wrap flex items-center gap-3 lg:gap-6 h-[68px] lg:h-[84px]">
           <div className="flex items-center gap-3 min-w-0 flex-1 lg:flex-none lg:w-[240px] xl:w-[300px]">
             <button type="button" onClick={() => setExpanded(true)} aria-label="Open now playing" className="relative flex-none group">
-              <Cover url={track.cover} className="w-12 h-12 lg:w-14 lg:h-14" sizes="56px" eager />
-              <span className="absolute inset-0 grid place-items-center bg-black/60 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"><ChevronUp size={22} /></span>
+              <Cover url={track.cover} className="w-12 h-12 lg:w-14 lg:h-14 rounded-[10px]" sizes="56px" eager />
+              <span className="absolute inset-0 rounded-[10px] grid place-items-center bg-black/60 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"><ChevronUp size={22} /></span>
             </button>
             <div className="min-w-0">
-              {track.href ? <A href={track.href} className="block font-semibold truncate hover:text-accent">{track.title}</A> : <div className="font-semibold truncate">{track.title}</div>}
+              <div className="flex items-center gap-2.5">
+                {track.href ? <A href={track.href} className="title block text-[0.9375rem] truncate hover:text-accent">{track.title}</A> : <div className="title text-[0.9375rem] truncate">{track.title}</div>}
+                <Playing />
+              </div>
               <div className={`text-sm truncate num ${error ? 'text-danger' : 'text-muted'}`} role={error ? 'alert' : undefined}>{error || track.subtitle}</div>
             </div>
           </div>
@@ -177,7 +198,7 @@ export function PlayerBar() {
             <Time kind="remaining" />
           </div>
           <div className="hidden xl:flex items-center"><Modes /><Volume /></div>
-          {track.href && <LicenseButton className="hidden md:inline-flex btn-sm" />}
+          {track.href && <QuickBuy />}
           <button type="button" className="icon-btn hidden sm:inline-grid" onClick={() => setExpanded(true)} aria-label="Open queue and player"><ChevronDown size={20} className="rotate-180" strokeWidth={1.75} /></button>
         </div>
       </section>

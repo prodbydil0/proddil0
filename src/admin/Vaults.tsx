@@ -22,7 +22,7 @@ export function Vaults() {
   return (
     <>
       <PageHead title="Private vaults" note="A private room for one artist, manager or label. Only people with the link can open it, and search engines never see it."><button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>Create a vault</button></PageHead>
-      <Loadable state={vaults}>{({ vaults: list }) => list.length === 0 ? <p className="border-y border-line py-10 text-muted">No vaults yet.</p> : (
+      <Loadable state={vaults}>{({ vaults: list }) => list.length === 0 ? <p className="card px-5 py-9 text-muted">No vaults yet.</p> : (
         <ul className="border-t border-line">
           {list.map((v) => (
             <li key={v.id} className="border-b border-line py-6 grid gap-5 lg:grid-cols-[1fr_auto]">

@@ -49,8 +49,10 @@ Cele șase beat-uri de la început sunt demo, cu sunet făcut de cod. Pe site-ul
 
 **Design and text.** În dreapta vezi magazinul în timp ce modifici, pe telefon, tabletă sau calculator. Vizitatorii văd schimbarea doar după ce apeși butonul **Publish** cu numărul de modificări. **Discard** renunță la modificări.
 
-- Teme gata făcute: Obsidian & Electric Lime (nouă), Forest Emerald & Rose și celelalte din versiunea veche.
+- Teme gata făcute: Forest Emerald & Rose (cea de acum, ca în versiunea ta), Obsidian & Emerald, Obsidian & Electric Lime și celelalte.
 - Culori, fonturi, colțuri, animații, texte, imaginea principală, linkuri sociale, secțiuni ascunse sau vizibile.
+
+Poza mare de pe prima pagină se schimbă la **Hero photo**. Pune o poză lată, de cel puțin 2000 de pixeli. Textul despre tine de pe prima pagină e un exemplu: rescrie-l cu vorbele tale.
 
 Ce ai personalizat în versiunea veche a rămas la fel.
 
@@ -74,7 +76,7 @@ PayPal nu spune magazinului ce comandă s-a plătit. De aceea:
 3. Adaugă un webhook la adresa `https://domeniul-tau/api/webhooks/paypal`, cu evenimentele `PAYMENT.CAPTURE.COMPLETED`, `PAYMENT.CAPTURE.DENIED`, `PAYMENT.CAPTURE.REFUNDED` și `PAYMENT.CAPTURE.REVERSED`.
 4. Copiază **Webhook ID** la `PAYPAL_WEBHOOK_ID=` și repornește.
 
-Codurile de reducere și prețurile schimbate merg doar în acest mod. Butoanele fixe cer mereu prețul setat în PayPal.
+Codurile promo, prețurile schimbate și plata mai multor beat-uri deodată merg doar în acest mod. Butoanele fixe cer mereu prețul setat în PayPal.
 
 ### Moldova
 Din sursele găsite, conturile din Moldova par să poată primi plăți, dar sursele nu sunt oficiale. Verifică în contul tău, înainte de lansare, că poți **primi** plăți. Plata cu cardul direct în pagină nu e inclusă, pentru că nu am găsit Moldova printre țările acceptate.
@@ -94,7 +96,13 @@ Textele licențelor sunt cele din versiunea veche. Arată-le unui jurist înaint
 - **Overview** îți arată întâi ce te așteaptă, apoi vânzările, ascultările și vizitele. Toate cifrele vin din baza ta de date.
 - **Orders**: fiecare comandă, cu fișiere, contract și plată.
 - **Service projects**: comenzile de Mix & Master și Custom Beat. Vezi cererea, descarci fișierele clientului, schimbi statusul și urci rezultatul.
-- **Customers** și **Discount codes**.
+- **Customers**: cine a cumpărat și cât.
+- **Promo codes**: procent sau sumă fixă, subtotal minim, dată de sfârșit, număr maxim de folosiri. Le poți modifica, opri și șterge.
+
+### Cine e în magazin
+**Visitors** arată un glob care se actualizează singur la 10 secunde. Punctele pline sunt oamenii care sunt acum în magazin, cele goale au fost mai devreme. Apasă pe o țară sau pe un vizitator și globul se întoarce acolo. Butonul din colț îl face hartă plată.
+
+Locul e estimat din adresa IP. Când intri tu de pe calculatorul pe care rulează magazinul, apari la „Unknown place”. E normal, dar vizita se numără.
 
 ## 6. Linkuri private pentru artiști și label-uri
 
@@ -126,7 +134,7 @@ ZIP-ul conține date despre clienți și masterele tale. Nu-l trimite nimănui.
 
 ## 9. Publici magazinul
 
-Pașii compleți sunt în [DEPLOYMENT.md](DEPLOYMENT.md). Pe scurt:
+Cel mai simplu e [Render](https://render.com): New, Blueprint, alegi proiectul din GitHub și fișierul `render.yaml` face restul. Pașii compleți sunt în [DEPLOYMENT.md](DEPLOYMENT.md). Pe scurt:
 
 1. Alege un hosting cu **disc persistent**. Planurile gratuite fără disc șterg beat-urile și comenzile la fiecare repornire. Ghidul vechi le recomanda. Nu le folosi pentru vânzări reale.
 2. Pune variabilele din `.env.example`, cu `NODE_ENV=production` și `APP_URL=https://domeniul-tau`.
@@ -134,6 +142,8 @@ Pașii compleți sunt în [DEPLOYMENT.md](DEPLOYMENT.md). Pe scurt:
 4. Fă o cumpărare de test în PayPal Sandbox, apoi una reală mică, și dă refund.
 
 ### Înainte de lansare
+**Launch check** din admin îți arată singur ce e gata și ce lipsește. Tot acolo e adresa de webhook pentru PayPal, cu buton de copiere.
+
 - [ ] Beat-urile demo sunt înlocuite sau scoase
 - [ ] Contul PayPal poate primi plăți
 - [ ] La cumpărarea de test a ajuns email-ul, și nu în Spam

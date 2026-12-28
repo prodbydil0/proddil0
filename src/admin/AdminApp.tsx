@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { ExternalLink, LogOut, Menu, X } from 'lucide-react';
+import { Activity, ClipboardCheck, CreditCard, DatabaseBackup, Disc3, ExternalLink, Globe2, LayoutDashboard, LockKeyhole, LogOut, Mail, Menu, Palette, Settings2, ShoppingBag, Tag, Ticket, Users, X, type LucideIcon } from 'lucide-react';
 import { api } from '../lib/api';
 import { navigate, useLocation } from '../lib/router';
 import { Field, Mark } from '../components/ui';
@@ -10,14 +10,16 @@ import { Customers, Discounts, Emails, Orders, Payments, Projects } from './Sale
 import { Vaults } from './Vaults';
 import { Backups, Prices, Settings } from './Business';
 import { Design } from './Design';
+import { LaunchCheck } from './LaunchCheck';
 
 const Visitors = lazy(() => import('./Visitors'));
 
 const GROUPS: Array<{ label: string; tabs: Array<[string, string, () => React.ReactNode]> }> = [
-  { label: 'Studio', tabs: [['overview', 'Overview', () => <Overview />], ['beats', 'Beats', () => <Beats />], ['vaults', 'Private vaults', () => <Vaults />]] },
-  { label: 'Sales', tabs: [['orders', 'Orders', () => <Orders />], ['projects', 'Service projects', () => <Projects />], ['customers', 'Customers', () => <Customers />], ['discounts', 'Discount codes', () => <Discounts />], ['payments', 'Payments', () => <Payments />], ['emails', 'Emails', () => <Emails />]] },
+  { label: 'Studio', tabs: [['overview', 'Overview', () => <Overview />], ['launch', 'Launch check', () => <LaunchCheck />], ['beats', 'Beats', () => <Beats />], ['vaults', 'Private vaults', () => <Vaults />]] },
+  { label: 'Sales', tabs: [['orders', 'Orders', () => <Orders />], ['projects', 'Service projects', () => <Projects />], ['customers', 'Customers', () => <Customers />], ['discounts', 'Promo codes', () => <Discounts />], ['payments', 'Payments', () => <Payments />], ['emails', 'Emails', () => <Emails />]] },
   { label: 'Store', tabs: [['design', 'Design and text', () => <Design />], ['prices', 'Licenses and prices', () => <Prices />], ['visitors', 'Visitors', () => <Visitors />], ['settings', 'Settings', () => <Settings />], ['backups', 'Backup and export', () => <Backups />]] },
 ];
+const ICONS: Record<string, LucideIcon> = { overview: LayoutDashboard, launch: ClipboardCheck, beats: Disc3, vaults: LockKeyhole, orders: ShoppingBag, projects: Activity, customers: Users, discounts: Ticket, payments: CreditCard, emails: Mail, design: Palette, prices: Tag, visitors: Globe2, settings: Settings2, backups: DatabaseBackup };
 const TABS = GROUPS.flatMap((g) => g.tabs);
 const KEY = 'dil0.admin';
 
@@ -70,9 +72,9 @@ function SignIn({ onToken }: { onToken: (t: string) => void }) {
   };
   return (
     <main className="wrap min-h-svh grid place-items-center py-12">
-      <form onSubmit={submit} className="w-full max-w-[400px] grid gap-5">
-        <Mark size={44} />
-        <h1 className="text-2xl font-semibold tracking-[-0.02em]">{first ? 'Choose a studio password' : 'Studio sign in'}</h1>
+      <form onSubmit={submit} className="card p-6 sm:p-9 w-full max-w-[440px] grid gap-5">
+        <Mark size={44} className="text-accent" />
+        <h1 className="title text-[1.5rem]">{first ? 'Choose a studio password' : 'Studio sign in'}</h1>
         {first && <p className="text-muted -mt-2">This is the first start. The password protects your beats, orders and settings.</p>}
         {error && <p role="alert" className="notice notice-bad">{error}</p>}
         {status?.needsSetupCode && (
@@ -103,14 +105,19 @@ function Shell({ token, signOut }: { token: string; signOut: () => void }) {
     navigate(`/studio-admin?tab=${id}`);
   };
 
+  const icon = (id: string) => {
+    const Icon = ICONS[id];
+    return <Icon size={18} strokeWidth={1.75} className="flex-none group-aria-[current=page]:text-accent" />;
+  };
+
   const nav = (
     <nav aria-label="Studio" className="grid gap-6">
       {GROUPS.map((g) => (
         <div key={g.label}>
           <p className="px-3 mb-1 text-sm text-muted">{g.label}</p>
           {g.tabs.map(([id, label]) => (
-            <button key={id} type="button" onClick={() => go(id)} aria-current={current[0] === id ? 'page' : undefined} className="block w-full text-left px-3 min-h-10 rounded-theme text-[0.9375rem] text-ink/80 hover:bg-raised hover:text-ink aria-[current=page]:bg-ink aria-[current=page]:text-bg aria-[current=page]:font-medium">
-              {label}
+            <button key={id} type="button" onClick={() => go(id)} aria-current={current[0] === id ? 'page' : undefined} className="group flex w-full items-center gap-3 text-left px-3 min-h-10 rounded-theme text-[0.9375rem] text-muted transition-colors hover:bg-raised hover:text-ink aria-[current=page]:bg-accent/15 aria-[current=page]:text-ink aria-[current=page]:font-medium">
+              {icon(id)}{label}
             </button>
           ))}
         </div>
@@ -127,12 +134,12 @@ function Shell({ token, signOut }: { token: string; signOut: () => void }) {
       <div className="lg:grid lg:grid-cols-[232px_minmax(0,1fr)] min-h-svh">
         <aside className="hidden lg:block border-r border-line bg-surface">
           <div className="sticky top-0 max-h-svh overflow-y-auto p-4">
-            <div className="flex items-center gap-2.5 px-3 h-12 mb-4"><Mark size={22} /><span className="font-semibold">Studio</span></div>
+            <div className="flex items-center gap-2.5 px-3 h-12 mb-4"><Mark size={24} className="text-accent" /><span className="title">Studio</span></div>
             {nav}
           </div>
         </aside>
         <div className="lg:hidden sticky top-0 z-40 bg-surface border-b border-line flex items-center justify-between px-4 h-14">
-          <span className="flex items-center gap-2.5 font-semibold"><Mark size={22} />{current[1]}</span>
+          <span className="flex items-center gap-2.5 font-semibold"><Mark size={22} className="text-accent" />{current[1]}</span>
           <button type="button" className="icon-btn" aria-label={menu ? 'Close menu' : 'Open menu'} aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? <X size={22} /> : <Menu size={22} />}</button>
         </div>
         {menu && <div className="lg:hidden fixed inset-x-0 top-14 bottom-0 z-40 bg-surface overflow-y-auto p-4">{nav}</div>}

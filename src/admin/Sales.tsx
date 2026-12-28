@@ -1,15 +1,16 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Download } from 'lucide-react';
 import { SERVICE_ORDER_STATUSES, type CustomerUpload, type EmailDeliveryLog, type Order, type ServiceProject } from '../types';
 import { useAsync } from '../lib/useAsync';
 import { fileSize, money } from '../lib/format';
 import { Field, Sheet } from '../components/ui';
-import { Confirm, fromLocalInput, Loadable, PageHead, Section, Table, Tag, useAdmin, when } from './kit';
+import { Confirm, fromLocalInput, Loadable, PageHead, Section, Table, Tag, toLocalInput, useAdmin, when } from './kit';
 
 export const STATUS_LABEL: Record<string, string> = { pending: 'Not paid', paid: 'Paid', review: 'Needs a check', failed: 'Failed', refunded: 'Refunded', partially_refunded: 'Partly refunded', cancelled: 'Cancelled' };
 export const STATUS_TONE: Record<string, string> = { paid: 'good', partially_refunded: 'good', review: 'bad', failed: 'bad' };
-type AdminOrder = Order & { receipt_number?: string };
-const itemOf = (o: AdminOrder) => (o.beat_title ? `${o.beat_title}, ${o.license_name}` : o.service_slug === 'mix_master' ? 'Mix & Master' : 'Custom beat');
+type AdminOrder = Order & { receipt_number?: string; item_count?: number };
+/** A cart order lists its beats in beat_title, separated by commas. */
+const itemOf = (o: AdminOrder) => ((o.item_count || 0) > 1 ? `${o.item_count} beats: ${o.beat_title}` : o.beat_title ? `${o.beat_title}, ${o.license_name}` : o.service_slug === 'mix_master' ? 'Mix & Master' : 'Custom beat');
 
 export function Orders() {
   const { call, download } = useAdmin();
@@ -128,37 +129,50 @@ export function Customers() {
   );
 }
 
-interface Discount { id: string; code: string; kind: 'percent' | 'fixed'; amount: number; applies_to: string; max_uses: number | null; used_count: number; expires_at: string | null; active: number }
+interface Discount { id: string; code: string; kind: 'percent' | 'fixed'; amount: number; applies_to: string; min_subtotal_usd: number; max_uses: number | null; used_count: number; expires_at: string | null; active: number }
 const TARGETS: Record<string, string> = { all: 'Everything', basic_lease: 'Basic Lease', exclusive_lease: 'Exclusive Lease', mix_master: 'Mix & Master', custom_beat: 'Custom beat' };
 
 export function Discounts() {
   const { call, run } = useAdmin();
   const list = useAsync(() => call<{ available: boolean; discounts: Discount[] }>('/discounts'), []);
-  const blank = { code: '', kind: 'percent', amount: '', applies_to: 'all', max_uses: '', expires_at: '' };
+  const blank = { code: '', kind: 'percent', amount: '', applies_to: 'all', min_subtotal_usd: '', max_uses: '', expires_at: '' };
   const [f, setF] = useState(blank);
-  const create = async (e: React.FormEvent) => {
+  const [editing, setEditing] = useState<Discount | null>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const reset = () => { setF(blank); setEditing(null); };
+  const edit = (d: Discount) => {
+    setEditing(d);
+    setF({ code: d.code, kind: d.kind, amount: String(d.amount), applies_to: d.applies_to, min_subtotal_usd: d.min_subtotal_usd ? String(d.min_subtotal_usd) : '', max_uses: d.max_uses ? String(d.max_uses) : '', expires_at: toLocalInput(d.expires_at) });
+    form.current?.scrollIntoView({ block: 'center' });
+  };
+  const save = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (await run(() => call('/discounts', { body: { ...f, amount: Number(f.amount), max_uses: f.max_uses ? Number(f.max_uses) : null, expires_at: fromLocalInput(f.expires_at) || null } }), 'Code created.')) { setF(blank); list.refresh(); }
+    const { code, ...rest } = f;
+    const body = { ...rest, amount: Number(f.amount), min_subtotal_usd: Number(f.min_subtotal_usd) || 0, max_uses: f.max_uses ? Number(f.max_uses) : null, expires_at: fromLocalInput(f.expires_at) || null };
+    const ok = await run(() => (editing ? call(`/discounts/${editing.id}`, { method: 'PATCH', body }) : call('/discounts', { body: { ...body, code } })), editing ? 'Code saved.' : 'Code created.');
+    if (ok) { reset(); list.refresh(); }
   };
   return (
     <>
-      <PageHead title="Discount codes" />
+      <PageHead title="Promo codes" />
       <Loadable state={list}>{({ available, discounts }) => (
         <>
           {!available && <p className="notice mb-8">Customers cannot use codes yet. PayPal Hosted Buttons always charge a fixed price, so a discount needs the PayPal Orders API. Add PAYPAL_CLIENT_SECRET and PAYPAL_CLIENT_ID on the server to turn it on.</p>}
-          <form onSubmit={create} className="grid gap-4 sm:grid-cols-2 xl:grid-cols-[1.2fr_1fr_.8fr_1.2fr_.8fr_1.4fr_auto] items-end mb-10">
-            <Field label="Code"><input className="input uppercase" required value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} /></Field>
+          <form ref={form} onSubmit={save} className="card p-5 sm:p-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4 items-end mb-10">
+            <h2 className="title sm:col-span-2 lg:col-span-4">{editing ? `Edit ${editing.code}` : 'New code'}</h2>
+            <Field label="Code"><input className="input num uppercase" required disabled={Boolean(editing)} value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} /></Field>
             <Field label="Type"><select className="input" value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })}><option value="percent">Percent</option><option value="fixed">USD off</option></select></Field>
             <Field label="Amount"><input className="input num" required type="number" step="0.01" min="0.01" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} /></Field>
             <Field label="Works for"><select className="input" value={f.applies_to} onChange={(e) => setF({ ...f, applies_to: e.target.value })}>{Object.entries(TARGETS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></Field>
-            <Field label="Max uses"><input className="input num" type="number" min="1" value={f.max_uses} onChange={(e) => setF({ ...f, max_uses: e.target.value })} /></Field>
+            <Field label="Minimum subtotal, USD"><input className="input num" type="number" step="0.01" min="0" placeholder="None" value={f.min_subtotal_usd} onChange={(e) => setF({ ...f, min_subtotal_usd: e.target.value })} /></Field>
+            <Field label="Max uses"><input className="input num" type="number" min="1" placeholder="No limit" value={f.max_uses} onChange={(e) => setF({ ...f, max_uses: e.target.value })} /></Field>
             <Field label="Ends"><input className="input num" type="datetime-local" value={f.expires_at} onChange={(e) => setF({ ...f, expires_at: e.target.value })} /></Field>
-            <button className="btn btn-primary">Create</button>
+            <div className="flex gap-2.5"><button className="btn btn-primary flex-1">{editing ? 'Save' : 'Create'}</button>{editing && <button type="button" className="btn btn-line" onClick={reset}>Cancel</button>}</div>
           </form>
-          <Table head={['Code', 'Discount', 'Works for', 'Used', 'Ends', 'State', '']} count={discounts.length} empty="No codes yet.">
+          <Table head={['Code', 'Discount', 'Works for', 'From', 'Used', 'Ends', 'State', '']} count={discounts.length} empty="No codes yet.">
             {discounts.map((d) => (
-              <tr key={d.id}><td className="font-semibold">{d.code}</td><td className="num">{d.kind === 'percent' ? `${d.amount}%` : money(d.amount)}</td><td>{TARGETS[d.applies_to]}</td><td className="num">{d.used_count}{d.max_uses ? ` of ${d.max_uses}` : ''}</td><td className="num">{when(d.expires_at) || 'Never'}</td><td><Tag tone={d.active ? 'good' : 'wait'}>{d.active ? 'On' : 'Off'}</Tag></td>
-                <td><div className="flex gap-2 justify-end"><button type="button" className="btn btn-sm btn-line" onClick={() => run(() => call(`/discounts/${d.id}`, { method: 'PATCH', body: { active: !d.active } })).then(list.refresh)}>{d.active ? 'Turn off' : 'Turn on'}</button>{!d.used_count && <Confirm label="Delete" question="Delete this code?" action="Delete" onConfirm={() => run(() => call(`/discounts/${d.id}`, { method: 'DELETE' }), 'Code deleted.').then(list.refresh)} />}</div></td></tr>
+              <tr key={d.id}><td className="font-semibold">{d.code}</td><td className="num">{d.kind === 'percent' ? `${d.amount}%` : money(d.amount)}</td><td>{TARGETS[d.applies_to]}</td><td className="num">{d.min_subtotal_usd ? money(d.min_subtotal_usd) : ''}</td><td className="num">{d.used_count}{d.max_uses ? ` of ${d.max_uses}` : ''}</td><td className="num">{when(d.expires_at) || 'Never'}</td><td><Tag tone={d.active ? 'good' : 'wait'}>{d.active ? 'On' : 'Off'}</Tag></td>
+                <td><div className="flex gap-2 justify-end"><button type="button" className="btn btn-sm btn-line" onClick={() => edit(d)}>Edit</button><button type="button" className="btn btn-sm btn-line" onClick={() => run(() => call(`/discounts/${d.id}`, { method: 'PATCH', body: { active: !d.active } })).then(list.refresh)}>{d.active ? 'Turn off' : 'Turn on'}</button>{!d.used_count && <Confirm label="Delete" question="Delete this code?" action="Delete" onConfirm={() => run(() => call(`/discounts/${d.id}`, { method: 'DELETE' }), 'Code deleted.').then(list.refresh)} />}</div></td></tr>
             ))}
           </Table>
         </>
@@ -235,7 +249,7 @@ export function Projects() {
       <PageHead title="Service projects"><label className="flex items-center gap-2.5"><input type="checkbox" className="w-5 h-5 accent-[var(--accent)]" checked={done} onChange={(e) => setDone(e.target.checked)} />Show finished and unpaid</label></PageHead>
       <Loadable state={data}>{({ projects, uploads }) => {
         const shown = projects.filter((p) => done || !['Completed', 'Cancelled', 'Refunded', 'Awaiting Payment'].includes(p.status));
-        return shown.length ? <ul className="border-t border-line">{shown.map((p) => <Project key={p.id + p.updated_at} p={p} uploads={uploads.filter((u) => u.service_project_id === p.id)} refresh={data.refresh} />)}</ul> : <p className="border-y border-line py-10 text-muted">No open projects.</p>;
+        return shown.length ? <ul className="border-t border-line">{shown.map((p) => <Project key={p.id + p.updated_at} p={p} uploads={uploads.filter((u) => u.service_project_id === p.id)} refresh={data.refresh} />)}</ul> : <p className="card px-5 py-9 text-muted">No open projects.</p>;
       }}</Loadable>
     </>
   );

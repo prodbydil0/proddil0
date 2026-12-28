@@ -16,7 +16,9 @@
 
 **Audio is analysed on the server.** Waveforms are computed from the real preview at upload, so the catalog draws them without downloading audio.
 
-**The 3D emblem is optional.** The page loads a rendered still image. Desktop computers with a graphics chip then load Three.js when the browser is idle. Phones, data saver, reduced motion and slow machines keep the image. While a beat plays, the plates move with the bass and mids of what is really playing.
+**Motion is CSS.** Entrances, scroll effects, hovers and page transitions are stylesheets, so they run without extra scripts and switch off with the visitor's reduced motion setting. Only the visitor globe in the studio is drawn with a script, on a canvas.
+
+**Visitor totals come from the whole table.** The studio counts in SQL and sends one pin per place. A visitor whose country is known but not the city is shown in the middle of the country and marked as approximate. A visitor without any location counts in the totals and is never placed on the map.
 
 **No router, state or UI library.** Nine routes, a small player store and native `<dialog>`, `<details>` and form controls cover the needs.
 
@@ -26,6 +28,6 @@
 
 ## Limits to know
 
-- One order per license. The cart is a list of licenses to check out one after the other, because each license is its own contract.
+- A whole cart is one order and one payment, with a separate license contract for every beat. Hosted Buttons have fixed prices, so without the PayPal secret a cart is paid one beat at a time and promo codes are off.
 - Rate limits are kept in memory and start again with the server.
 - A full database restore replaces everything, including orders made since. That is why it asks for a typed confirmation and saves the current state first.

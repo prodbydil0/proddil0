@@ -66,6 +66,8 @@ export interface CartItem {
 
 export const favorites = persisted<string[]>('dil0.favorites', []);
 export const cart = persisted<CartItem[]>('dil0.cart', []);
+export const promo = persisted<string>('dil0.promo', '');
+export const catalogView = persisted<'grid' | 'list'>('dil0.view', 'grid');
 
 export function toggleFavorite(id: string): void {
   const now = favorites.get();

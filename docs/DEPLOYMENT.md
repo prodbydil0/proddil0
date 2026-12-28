@@ -7,7 +7,16 @@
 - HTTPS. PayPal webhooks and the security headers need it.
 - 1 GB of memory is comfortable. Uploads go straight to disk.
 
-## Option A: a platform with disks (Render, Railway, Fly.io)
+## Option A: Render, with the recipe in this repository
+
+1. Sign in at [render.com](https://render.com), then New, Blueprint, and pick this repository.
+2. Render reads `render.yaml`: a paid plan with a 10 GB disk, the build, the start command and all fixed settings. It asks you for the rest. Leave empty what you do not have yet, except `APP_URL` and `ADMIN_PASSWORD`.
+3. Open the service, Settings, Custom Domains, and add your domain. Render shows the DNS records to enter where you bought it, and fetches the HTTPS certificate.
+4. Open `https://your-domain.com/studio-admin` and go through **Launch check**.
+
+The settings in the recipe were run in production mode on a local machine, not on Render.
+
+## Option B: another platform with disks (Railway, Fly.io)
 
 1. Create a web service from this repository.
 2. Build command: `npm ci --include=dev && npm run build`. Start command: `npm start`.
@@ -35,7 +44,7 @@ A random secret: `node -e "console.log(require('crypto').randomBytes(48).toStrin
 
 5. Health check path: `/api/health`.
 
-## Option B: your own Linux server
+## Option C: your own Linux server
 
 ```bash
 git clone <your repository> /opt/proddil0 && cd /opt/proddil0
@@ -68,7 +77,7 @@ your-domain.com {
 
 Close port 3000 in the firewall so visitors can only come through Caddy. Logs: `journalctl -u proddil0`.
 
-These two options are instructions. They were not run on a real host as part of this work.
+The options are instructions. They were not run on a real host as part of this work.
 
 ## PayPal
 
@@ -83,7 +92,8 @@ Try it first with `PAYPAL_MODE=sandbox` and a sandbox client ID and secret on a 
 | --- | --- | --- |
 | Who confirms the payment | You, in the admin | The server, with PayPal |
 | Files unlock | After your confirmation | Within seconds |
-| Discount codes, changed prices | Not possible | Work |
+| Several beats in one payment | One at a time | Work |
+| Promo codes, changed prices | Not possible | Work |
 
 **Moldova.** PayPal accounts in Moldova appear to be able to receive payments, but this comes from unofficial sources. Moldova was not found among the countries for card fields on your own page. The full official list could not be opened from the development environment. Check both in your PayPal account before launch. The store offers PayPal only and shows no other method.
 
@@ -101,7 +111,7 @@ What happens to your content:
 
 - Beats, files, orders, customers, licenses, receipts, PayPal IDs, prices and customer links stay.
 - Licenses that were already sold keep their exact terms.
-- Texts, colors and images you changed stay. Only values that still equal the old defaults move to the new design. The old look is one click away: Design and text, Forest Emerald & Rose.
+- Texts, colors and images you changed stay. Only texts that still equal the old defaults are replaced. The theme stays Forest Emerald & Rose, and the others are one click away in Design and text.
 
 ## Backup
 

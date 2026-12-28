@@ -71,7 +71,7 @@ export function buildLaunchCheck() {
     group: 'Payments',
     label: 'PayPal webhook ID',
     state: has('PAYPAL_WEBHOOK_ID') ? 'ready' : 'missing',
-    detail: has('PAYPAL_WEBHOOK_ID') ? 'Set. PayPal can report payments and refunds on its own.' : 'Add the webhook address below in the PayPal developer dashboard, then paste the ID PayPal gives you.',
+    detail: has('PAYPAL_WEBHOOK_ID') ? 'Set. PayPal can report payments and refunds on its own.' : 'Add the webhook address on this page in the PayPal developer dashboard, then paste the ID PayPal gives you.',
     setting: 'PAYPAL_WEBHOOK_ID',
   });
   const mode = (process.env.PAYPAL_MODE || 'live').toLowerCase();
@@ -167,7 +167,7 @@ export function buildLaunchCheck() {
     group: 'Safety',
     label: 'Admin password',
     state: auth.needsInitialSetup ? 'missing' : 'ready',
-    detail: auth.needsInitialSetup ? 'Not set.' : 'Set and stored as a hash.',
+    detail: auth.needsInitialSetup ? 'Not set.' : has('ADMIN_PASSWORD') ? 'Set in your environment.' : 'Set. Only a hash of it is stored.',
   });
   add({
     id: 'session_secret',

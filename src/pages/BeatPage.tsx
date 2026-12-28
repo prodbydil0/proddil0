@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { api, ApiError } from '../lib/api';
 import { cart, putInCart, toTrack, useStore } from '../lib/store';
-import { openCheckout } from '../lib/checkout';
+import { buyNow, openCart } from '../lib/checkout';
 import { addToQueue, usePlayer } from '../lib/player';
 import { clock, longDate, money } from '../lib/format';
 import { useAsync } from '../lib/useAsync';
@@ -30,7 +30,7 @@ export function BeatPage({ slug }: { slug: string }) {
   const related = useMemo(() => {
     if (!beat) return [];
     const score = (b: typeof beat) => (b.genre === beat.genre ? 3 : 0) + b.tags.filter((t) => beat.tags.includes(t)).length + (b.musical_key === beat.musical_key ? 1 : 0) - Math.abs(b.bpm - beat.bpm) / 20;
-    return beats.filter((b) => b.id !== beat.id).sort((a, b) => score(b) - score(a)).slice(0, 4);
+    return beats.filter((b) => b.id !== beat.id).sort((a, b) => score(b) - score(a)).slice(0, 3);
   }, [beat, beats]);
 
   if (!beat) {
@@ -41,9 +41,9 @@ export function BeatPage({ slug }: { slug: string }) {
         <Message
           title={sold ? `${missing.data?.data.title} is sold` : 'This beat is not available'}
           text={sold ? 'Another artist bought the exclusive license, so it left the store for good. These are still open.' : 'The link may be old, or the beat was taken down.'}
-          action={{ href: '/#beats', label: 'Browse beats' }}
+          action={{ href: '/#catalog', label: 'Browse beats' }}
         />
-        {beats.length > 0 && <div className="wrap pb-[var(--section)]"><BeatList beats={beats.slice(0, 4)} /></div>}
+        {beats.length > 0 && <div className="wrap pb-[var(--section)]"><BeatList beats={beats.slice(0, 3)} /></div>}
       </>
     );
   }
@@ -69,9 +69,9 @@ export function BeatPage({ slug }: { slug: string }) {
           </dl>
           {beat.description && <p className="mt-6 text-lg prose-measure">{beat.description}</p>}
           <ul className="mt-5 flex flex-wrap gap-x-5 gap-y-1 text-muted" aria-label="Genre, mood and tags">
-            <li><A href={`/?genre=${encodeURIComponent(beat.genre)}#beats`} className="link">{beat.genre}</A></li>
-            {beat.mood.split(/[·,]/).map((m) => m.trim()).filter(Boolean).map((m) => <li key={m}><A href={`/?mood=${encodeURIComponent(m)}#beats`} className="link">{m}</A></li>)}
-            {beat.tags.map((t) => <li key={t}><A href={`/?tag=${encodeURIComponent(t)}#beats`} className="link">{t}</A></li>)}
+            <li><A href={`/?genre=${encodeURIComponent(beat.genre)}#catalog`} className="link">{beat.genre}</A></li>
+            {beat.mood.split(/[·,]/).map((m) => m.trim()).filter(Boolean).map((m) => <li key={m}><A href={`/?mood=${encodeURIComponent(m)}#catalog`} className="link">{m}</A></li>)}
+            {beat.tags.map((t) => <li key={t}><A href={`/?tag=${encodeURIComponent(t)}#catalog`} className="link">{t}</A></li>)}
           </ul>
           <div className="mt-6 -ml-3 flex flex-wrap items-center gap-1">
             <FavoriteButton id={beat.id} title={beat.title} />
@@ -83,19 +83,19 @@ export function BeatPage({ slug }: { slug: string }) {
             <h2 id="license-this" className="font-semibold text-xl">License this beat</h2>
             {!beat.purchasable && <p className="notice mt-4">{beat.unavailable_reason}</p>}
             {beat.is_reserved && <p className="notice mt-4" role="status">Another artist is checking out an exclusive license right now. If they do not finish, the beat opens again within 15 minutes.</p>}
-            <ul className="mt-4 border-t border-line">
+            <ul className="mt-4 grid gap-4">
               {licenses.map((l) => (
-                <li key={l.slug} className="border-b border-line py-6 grid gap-4 sm:grid-cols-[1fr_auto] sm:items-start">
+                <li key={l.slug} className={`card p-5 sm:p-6 grid gap-4 sm:grid-cols-[1fr_auto] sm:items-start ${l.slug === 'exclusive_lease' ? 'border-accent-2/45!' : ''}`}>
                   <div>
-                    <h3 className="text-lg font-semibold">{l.name} <span className="num ml-2">{money(l.price_usd)}</span></h3>
+                    <h3 className="title text-[1.0625rem]">{l.name} <span className={`num ml-2 ${l.slug === 'exclusive_lease' ? 'text-accent-2' : 'text-accent'}`}>{money(l.price_usd)}</span></h3>
                     <p className="mt-1">{l.slug === 'exclusive_lease' ? site.exclusive_badge_text : site.basic_badge_text}</p>
                     <p className="mt-1 text-muted">{l.included_files.join(', ')}</p>
                     <p className="mt-1 text-muted">{l.terms.audio_streams_limit}</p>
                   </div>
                   {beat.purchasable && (
                     <div className="flex sm:flex-col gap-2.5">
-                      <button type="button" className="btn btn-primary max-sm:flex-1" disabled={beat.is_reserved} onClick={() => openCheckout({ kind: 'beat', beat, license: l.slug })}>Buy</button>
-                      <button type="button" className="btn btn-line max-sm:flex-1" disabled={inCart === l.slug} onClick={() => putInCart({ beatId: beat.id, license: l.slug })}>{inCart === l.slug ? 'In cart' : 'Add to cart'}</button>
+                      <button type="button" className="btn btn-primary max-sm:flex-1" disabled={beat.is_reserved} onClick={() => buyNow(beat, l.slug)}>Buy</button>
+                      <button type="button" className="btn btn-line max-sm:flex-1" aria-pressed={inCart === l.slug} onClick={() => (inCart === l.slug ? openCart() : putInCart({ beatId: beat.id, license: l.slug }))}>{inCart === l.slug ? 'In cart' : 'Add to cart'}</button>
                     </div>
                   )}
                 </li>

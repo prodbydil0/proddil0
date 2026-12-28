@@ -5,6 +5,7 @@ import { useStore } from '../lib/store';
 import { openCheckout } from '../lib/checkout';
 import { fileSize, money } from '../lib/format';
 import { Field } from '../components/ui';
+import { Photo } from './Home';
 
 export const AUDIO_ACCEPT = '.wav,.mp3,.zip,.flac,.aiff,.aif,.m4a';
 const EXTENSIONS = AUDIO_ACCEPT.split(',');
@@ -93,10 +94,11 @@ function ServiceSection({ service }: { service: ServiceConfig }) {
     ['Publishing', service.publishing_terms_text],
   ];
   return (
-    <section id={service.slug} aria-labelledby={`${service.slug}-title`} className="wrap border-t border-line py-[calc(var(--section)*.6)] grid gap-10 lg:gap-20 lg:grid-cols-2 scroll-mt-[var(--header)]">
+    <section id={service.slug} aria-labelledby={`${service.slug}-title`} className="wrap border-t border-line pt-10 lg:pt-14 pb-[calc(var(--section)*.8)] grid gap-10 lg:gap-16 lg:grid-cols-2 scroll-mt-[var(--header)]">
       <div>
+        <div className="card overflow-hidden aspect-[16/8] mb-8"><div className="slow-photo h-full"><Photo name={service.slug === 'mix_master' ? 'tape' : 'drums'} alt="" sizes="(min-width:1024px) 46vw, 94vw" /></div></div>
         <h2 id={`${service.slug}-title`} className="display text-[length:var(--step-2)]">{service.name}</h2>
-        <p className="num text-3xl mt-4">{money(service.price_usd)} <span className="text-base text-muted">USD</span></p>
+        <p className="num text-[1.75rem] text-accent mt-3">{money(service.price_usd)} <span className="text-base text-muted">USD</span></p>
         <p className="mt-5 text-lg prose-measure">{service.description}</p>
         <dl className="mt-8 border-t border-line">
           {facts.filter(([, v]) => v).map(([k, v]) => (
@@ -108,7 +110,7 @@ function ServiceSection({ service }: { service: ServiceConfig }) {
       </div>
       <form
         onSubmit={(e) => { e.preventDefault(); openCheckout({ kind: 'service', service, details: values, files }); }}
-        className="grid grid-cols-2 gap-x-4 gap-y-5 content-start"
+        className="card p-5 sm:p-8 self-start grid grid-cols-2 gap-x-4 gap-y-5 content-start"
       >
         {FORMS[service.slug].map((f) => (
           <div key={f.key} className={f.half ? 'col-span-2 sm:col-span-1' : 'col-span-2'}>

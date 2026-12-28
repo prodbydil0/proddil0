@@ -7,10 +7,10 @@ Version 3.0.0, 28 December 2026. Linux, Node.js 22.24, Chromium. Every number he
 | Check | Result |
 | --- | --- |
 | Type check (`npm run lint`) | No errors |
-| Server tests (`npm test`) | 36 passed, 0 failed |
-| Browser tests (`npm run test:e2e`) | 24 passed, 0 failed |
+| Server tests (`npm test`) | 40 passed, 0 failed |
+| Browser tests (`npm run test:e2e`) | 27 passed, 0 failed |
 | Production build | Works |
-| Accessibility, axe with WCAG 2.0 to 2.2 A and AA | 0 violations in 24 page states |
+| Accessibility, axe with WCAG 2.0 to 2.2 A and AA | 0 violations in 27 page states |
 | Known vulnerabilities (`npm audit`) | 0 |
 | Upgrade from version 2, and back | Works with a copy of a version 2 database |
 | Complete backup restored into an empty folder | Store starts with all beats |
@@ -19,10 +19,10 @@ PayPal is a local stand-in in these tests. No real payment was made and PayPal's
 
 ## What the browser tests do
 
-1. Find, play and buy: catalog, search, filters, shared link, favorites, cart, keyboard use.
-2. Pay: verified payment, cancelled payment, declined card, exclusive sale with two buyers, Hosted Buttons with confirmation and refund by the owner.
+1. Find, play and buy: catalog, search, filters, shared link, favorites, cart, grid and list, track drawer, keyboard use.
+2. Pay: verified payment, a whole cart in one order with a promo code, cancelled payment, declined card, exclusive sale with two buyers, Hosted Buttons with confirmation and refund by the owner.
 3. Receive: three files, license PDF, receipt, service order with files in both directions.
-4. Run the studio: upload one and several beats, schedule, hide, remove, restore, change the design, private vault with password and revoke, all 14 sections on desktop and phone.
+4. Run the studio: upload one and several beats, schedule, hide, remove, restore, change the design, private vault with password and revoke, visits from three countries on the globe, on the flat map and in the totals, all 15 sections on desktop and phone.
 5. Restart the server: orders, files, design and sign-in are still there.
 6. Ten screen sizes from 320 to 2560 pixels: no sideways scrolling, layout shift below 0.1.
 7. No console warnings, page errors or server errors anywhere.
@@ -33,16 +33,16 @@ Local production server, Chromium, first visit. Real visitors also have network 
 
 | | Version 2 | Version 3 |
 | --- | --- | --- |
-| Desktop, largest element visible | 436 ms | 208 ms |
-| Desktop, downloaded | 1,618 kB | 366 kB, plus 141 kB for the 3D emblem on computers with a graphics chip |
-| Phone, largest element visible | 316 ms | 120 ms |
-| Phone, downloaded | 693 kB | 328 kB |
+| Desktop, largest element visible | 436 ms | 164 ms |
+| Desktop, downloaded | 1,618 kB | 614 kB |
+| Phone, largest element visible | 316 ms | 136 ms |
+| Phone, downloaded | 693 kB | 493 kB |
 | Layout shift, desktop | 0.052 | 0 |
-| JavaScript on first load, compressed | 163 kB | 90 kB |
+| JavaScript on first load, compressed | 163 kB | 106 kB |
 
-Slow phone (1.6 Mbit/s, 150 ms delay, processor 4 times slower): home 1.7 s, beat page 2.3 s, slowest reaction to a tap 80 ms.
+Slow phone (1.6 Mbit/s, 150 ms delay, processor 4 times slower): home 1.8 s, beat page 2.1 s, slowest reaction to a tap 112 ms.
 
-These are lab values. The 3D emblem was checked with software graphics only, so its frame rate on real graphics chips was not measured. If frames take too long, the page returns to the still image by itself.
+These are lab values from one machine.
 
 ## Security
 
@@ -59,7 +59,8 @@ These are lab values. The 3D emblem was checked with software graphics only, so 
 
 - PayPal with real sandbox or live keys, and PayPal's real script under the security policy
 - Email delivery through Resend or Brevo
-- A public server with a domain and HTTPS
+- A public server with a domain and HTTPS. `render.yaml` was not run on Render. Its settings were run locally in production mode, and every page answered
+- Where real visitors come from. The tests send locations the way a proxy such as Cloudflare does. Without one, the server asks ipwho.is, which was not reachable from here
 - The Windows `.bat` files. They were written on Linux and not run on Windows
 - Safari and Firefox. Only Chromium was available
 

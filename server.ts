@@ -36,7 +36,9 @@ export async function createAppServer() {
   app.use(seoRoutes());
 
   const sendPage = (req: express.Request, res: express.Response, template: string) => {
-    const meta = resolvePageMeta(req.path, getBaseUrl(req));
+    // A shared /?beat=name link opens the store with that beat, so its preview card shows the beat as well.
+    const beat = req.path === '/' && typeof req.query.beat === 'string' ? resolvePageMeta(`/beat/${encodeURIComponent(req.query.beat)}`, getBaseUrl(req)) : null;
+    const meta = beat?.status === 200 ? beat : resolvePageMeta(req.path, getBaseUrl(req));
     res.status(meta.status).setHeader('Cache-Control', 'no-cache');
     if (meta.noindex) res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     if (req.path.startsWith('/vault/')) res.setHeader('Referrer-Policy', 'no-referrer');

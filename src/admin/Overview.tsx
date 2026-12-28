@@ -3,14 +3,16 @@ import { AlertTriangle } from 'lucide-react';
 import { useAsync } from '../lib/useAsync';
 import { money } from '../lib/format';
 import { A, Cover } from '../components/ui';
-import { Loadable, PageHead, Section, Table, Tag, useAdmin, when } from './kit';
+import { Choice, Loadable, PageHead, Section, Stats, Table, Tag, useAdmin, when } from './kit';
 import { STATUS_LABEL, STATUS_TONE } from './Sales';
 
 interface Insights {
   revenue: number; paid_orders: number; checkouts_started: number; failed_payments: number; unique_visitors: number; plays: number; conversion_rate: number | null;
   daily: Array<{ day: string; revenue: number; orders: number }>;
   by_product: Array<{ name: string; orders: number; revenue: number }>;
-  most_played: Array<{ id: string; title: string; cover_url: string; plays: number }>;
+  most_played: Array<{ id: string; title: string; cover_url: string; status: string; plays: number; sales: number; revenue: number }>;
+  catalog: { published: number | null; drafts: number | null; scheduled: number | null; sold: number | null; plays_all_time: number | null };
+  active_promo_codes: number;
   best_selling: Array<{ id: string; title: string; cover_url: string; orders: number; revenue: number }>;
   countries: Array<{ country_code: string; country_name: string; visitors: number }>;
   attention: { review: unknown[]; reported: unknown[]; unmatched_payments: number; failed_webhooks: number; failed_emails: number; beats_without_files: number };
@@ -25,9 +27,7 @@ export function Overview() {
   return (
     <>
       <PageHead title="Overview" note="Everything here is counted from real orders, plays and visits. Test orders are left out.">
-        <div role="group" aria-label="Period" className="flex border border-control rounded-theme overflow-hidden">
-          {RANGES.map(([id, label]) => <button key={id} type="button" aria-pressed={range === id} onClick={() => setRange(id)} className="px-3.5 min-h-10 text-[0.9375rem] aria-pressed:bg-ink aria-pressed:text-bg">{label}</button>)}
-        </div>
+        <Choice label="Period" value={range} onChange={setRange} options={RANGES} />
       </PageHead>
       <Loadable state={insights}>{(d) => <Body d={d} range={range} />}</Loadable>
       <Section title="Recent orders" action={<A href="/studio-admin?tab=orders" className="link">All orders</A>}>
@@ -77,19 +77,26 @@ function Body({ d, range }: { d: Insights; range: string }) {
           ))}
         </ul>
       )}
-      <dl className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-line border border-line">
-        {stats.map(([label, value, note]) => (
-          <div key={label} className="bg-bg p-4 lg:p-5">
-            <dt className="text-sm text-muted">{label}</dt>
-            <dd className="mt-1.5"><span className="block text-2xl font-semibold tracking-[-0.02em]">{value}</span><span className="block text-sm text-muted mt-0.5 min-h-5">{note}</span></dd>
-          </div>
-        ))}
+      <Stats rows={stats} />
+      <dl className="mt-3 card px-5 py-3.5 flex flex-wrap gap-x-9 gap-y-2">
+        {([['Published beats', d.catalog.published], ['Drafts', d.catalog.drafts], ['Scheduled', d.catalog.scheduled], ['Sold as exclusive', d.catalog.sold], ['Active promo codes', d.active_promo_codes], ['Plays since day one', d.catalog.plays_all_time]] as const).map(([k, n]) => <div key={k} className="flex items-baseline gap-2"><dt className="text-[0.9375rem] text-muted">{k}</dt><dd className="num">{n || 0}</dd></div>)}
       </dl>
       <Section title={range === 'all' ? 'Revenue per day, last 90 days' : 'Revenue per day'}><RevenueChart daily={d.daily} /></Section>
+      <Section title="Top beats by plays" note="Plays count once a listener stays for 5 seconds.">
+        <Table head={['', 'Beat', 'Plays', 'Sold', 'Revenue', 'State']} count={d.most_played.length} empty="No plays in this period.">
+          {d.most_played.map((r, i) => (
+            <tr key={r.id}>
+              <td className="num text-muted w-10 pl-1">{i + 1}</td>
+              <td><span className="flex items-center gap-3.5 min-w-[200px]"><Cover url={r.cover_url} sizes="44px" className="w-11 rounded-[8px]" /><span className="title text-[0.9375rem]">{r.title}</span></span></td>
+              <td className="num">{r.plays}</td><td className="num">{r.sales}</td><td className="num">{money(r.revenue)}</td>
+              <td><Tag tone={r.status === 'published' ? 'good' : 'wait'}>{({ published: 'For sale', draft: 'Draft', sold_exclusively: 'Sold as exclusive' } as Record<string, string>)[r.status] || 'In the trash'}</Tag></td>
+            </tr>
+          ))}
+        </Table>
+      </Section>
       <div className="grid gap-x-12 lg:grid-cols-2">
         <Section title="Revenue by product"><Bars rows={d.by_product.map((r) => ({ key: r.name, label: r.name, value: r.revenue, text: money(r.revenue), note: `${r.orders} sold` }))} empty="No sales in this period." /></Section>
         <Section title="Best-selling beats"><Bars rows={d.best_selling.map((r) => ({ key: r.id, label: r.title, cover: r.cover_url, value: r.revenue, text: money(r.revenue), note: `${r.orders} sold` }))} empty="No beat was sold in this period." /></Section>
-        <Section title="Most played beats"><Bars rows={d.most_played.map((r) => ({ key: r.id, label: r.title, cover: r.cover_url, value: r.plays, text: String(r.plays) }))} empty="No plays in this period." /></Section>
         <Section title="Visitors by country"><Bars rows={d.countries.map((r) => ({ key: r.country_code, label: r.country_name, value: r.visitors, text: String(r.visitors) }))} empty="No visits in this period." /></Section>
       </div>
       <div className="h-10" />
@@ -99,7 +106,7 @@ function Body({ d, range }: { d: Insights; range: string }) {
 
 function Bars({ rows, empty }: { rows: Array<{ key: string; label: string; value: number; text: string; note?: string; cover?: string }>; empty: string }) {
   const max = Math.max(1, ...rows.map((r) => r.value));
-  if (!rows.length) return <p className="border-y border-line py-8 text-muted">{empty}</p>;
+  if (!rows.length) return <p className="card px-5 py-9 text-muted">{empty}</p>;
   return (
     <ul className="grid gap-3.5 border-t border-line pt-4">
       {rows.map((r) => (

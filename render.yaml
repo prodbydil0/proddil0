@@ -1,0 +1,32 @@
+# Hosting recipe for render.com: New, Blueprint, pick this repository.
+# Render asks for every value marked "sync: false" and keeps it secret. Leave a value empty if you do not have it yet.
+services:
+  - type: web
+    name: proddil0
+    runtime: node
+    plan: starter # the free plan has no disk, so it would erase beats and orders
+    region: frankfurt
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    disk:
+      name: store-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - { key: NODE_VERSION, value: "22" }
+      - { key: NODE_ENV, value: production }
+      - { key: TRUST_PROXY, value: "1" }
+      - { key: DATABASE_PATH, value: /var/data/proddil0.db }
+      - { key: STORAGE_DIR, value: /var/data/private }
+      - { key: PUBLIC_UPLOADS_DIR, value: /var/data/uploads }
+      - { key: SESSION_SECRET, generateValue: true }
+      - { key: PAYPAL_MODE, value: live }
+      - { key: APP_URL, sync: false } # https://your-domain.com
+      - { key: ADMIN_PASSWORD, sync: false }
+      - { key: PAYPAL_CLIENT_SECRET, sync: false }
+      - { key: PAYPAL_WEBHOOK_ID, sync: false }
+      - { key: RESEND_API_KEY, sync: false }
+      - { key: EMAIL_FROM, sync: false } # prod.dil0 <orders@your-domain.com>
+      - { key: SUPPORT_EMAIL, sync: false }
+      - { key: ADMIN_NOTIFICATION_EMAIL, sync: false }
