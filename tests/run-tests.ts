@@ -498,7 +498,7 @@ try {
     assert.strictEqual(simRes.status, 200);
 
     // Calling sendOrderConfirmedEmails again must NOT send duplicate receipt for the same order
-    const { sendOrderConfirmedEmails, generateOrderLicensePdfAttachment } = await import('../server/email');
+    const { sendOrderConfirmedEmails, licenseAttachments } = await import('../server/email');
     const simJson = await simRes.json();
     await sendOrderConfirmedEmails(simJson.orderId);
     await sendOrderConfirmedEmails(simJson.orderId);
@@ -537,7 +537,7 @@ try {
     const orderRow = getDb()
       .prepare(`SELECT o.*, b.title as beat_title, b.bpm as beat_bpm, b.musical_key as beat_key, l.name as license_name FROM orders o LEFT JOIN beats b ON b.id = o.beat_id LEFT JOIN licenses l ON l.id = o.license_id WHERE o.id = ?`)
       .get(simJson.orderId) as never;
-    const att = await generateOrderLicensePdfAttachment(orderRow);
+    const [att] = await licenseAttachments(orderRow);
     assert.ok(att);
     assert.strictEqual(att.filename, `prod-dil0-license-${ord.orderNumber}.pdf`);
     assert.strictEqual(att.contentType, 'application/pdf');

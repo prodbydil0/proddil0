@@ -17,6 +17,7 @@ import {
 import { PRIVATE_BEATS_DIR, PRIVATE_UPLOADS_DIR, PRIVATE_DELIVERABLES_DIR, PUBLIC_UPLOADS_DIR, resolveConfinedPath } from './storage';
 import {
   CheckoutError,
+  MAX_CART_ITEMS,
   PAYPAL_PUBLIC_CLIENT_ID,
   cancelPendingOrder,
   isOrdersApiEnabled,
@@ -30,14 +31,16 @@ import {
   verifyAndHandlePayPalWebhook,
   releaseExpiredReservations,
 } from './paypal';
-import { buildReceiptPdfBuffer, buildLicensePdfBuffer } from './pdf';
-import { buildOrderReceiptPreview, getEmailConfig, resendEmailLog, sendOrderConfirmedEmails, sendServiceNotificationEmail } from './email';
+import { buildReceiptPdfBuffer } from './pdf';
+import { buildItemLicensePdf, buildOrderReceiptPreview, getEmailConfig, licenseFilename, resendEmailLog, sendOrderConfirmedEmails, sendServiceNotificationEmail } from './email';
 import { SERVICE_ORDER_STATUSES, THEME_PRESETS } from '../src/types';
 import { resolveVisitorGeo } from './geo';
 import { adminBeatRoutes, publicBeatRoutes, uploadToIncoming } from './beats';
 import { adminVaultRoutes, publicVaultRoutes } from './vault';
 import { adminInsightRoutes, recordPlay } from './insights';
-import { discountsAvailable, resolveDiscount } from './discounts';
+import { discountsAvailable, resolveDiscount, type DiscountTarget } from './discounts';
+import { beatItemsOf, currentDownloads, downloadUrls, issueDownloads } from './orderItems';
+import { buildLaunchCheck } from './launch';
 import { contentMatchesExtension, processUploadedImage } from './media';
 import { getSetupCode, isLoopbackRequest, rateLimit } from './security';
 
@@ -297,8 +300,8 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/analytics/play', beaconLimit, (req, res) => {
-    const beatId = String(req.body?.beatId || '');
+  router.post(['/beats/:id/play', '/analytics/play'], beaconLimit, (req, res) => {
+    const beatId = String(req.params.id || req.body?.beatId || '');
     const sessionId = String(req.body?.sessionId || '');
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(sessionId) || beatId.length > 80) {
       res.status(400).json({ error: 'Invalid play event.' });
@@ -310,8 +313,10 @@ export function createApiRouter(): express.Router {
   // =========================================================================
   // 2. CHECKOUT, PAYPAL & WEBHOOKS
   // =========================================================================
+  const cartSchema = z.array(z.object({ beatId: z.string().max(80), licenseSlug: z.enum(['basic_lease', 'exclusive_lease']) })).min(1).max(MAX_CART_ITEMS);
   const checkoutSchema = z.object({
     itemType: z.enum(['beat_license', 'service']),
+    items: cartSchema.optional(),
     beatId: z.string().optional(),
     licenseSlug: z.enum(['basic_lease', 'exclusive_lease']).optional(),
     serviceSlug: z.enum(['mix_master', 'custom_beat']).optional(),
@@ -354,18 +359,20 @@ export function createApiRouter(): express.Router {
   });
 
   router.post('/checkout/discount', lookupLimit, (req, res) => {
-    const target = String(req.body?.target || '') as 'basic_lease';
     const db = getDb();
-    const item = (db.prepare(`SELECT price_usd FROM licenses WHERE slug = ?`).get(target) || db.prepare(`SELECT price_usd FROM service_configs WHERE slug = ?`).get(target)) as
-      | { price_usd: number }
-      | undefined;
-    if (!item) {
+    const priceOf = (target: string) =>
+      ((db.prepare(`SELECT price_usd FROM licenses WHERE slug = ?`).get(target) || db.prepare(`SELECT price_usd FROM service_configs WHERE slug = ?`).get(target)) as { price_usd: number } | undefined)?.price_usd;
+    // Prices always come from the database. The browser only says what is in the cart.
+    const cart = cartSchema.safeParse(req.body?.items);
+    const targets = cart.success ? cart.data.map((i) => i.licenseSlug as DiscountTarget) : [String(req.body?.target || '') as DiscountTarget];
+    const lines = targets.map((target) => ({ target, priceUsd: priceOf(target) || 0 }));
+    if (lines.some((l) => !l.priceUsd)) {
       res.status(400).json({ error: 'Unknown item.' });
       return;
     }
     try {
-      const discount = resolveDiscount(db, String(req.body?.code || ''), target, item.price_usd);
-      if (!discount) throw new CheckoutError('Enter a discount code.');
+      const discount = resolveDiscount(db, String(req.body?.code || ''), lines);
+      if (!discount) throw new CheckoutError('Enter a promo code.');
       res.json(discount);
     } catch (err) {
       sendError(res, err, 'The code could not be checked.');
@@ -556,12 +563,22 @@ export function createApiRouter(): express.Router {
     const receipt = db.prepare(`SELECT * FROM receipts WHERE order_id = ?`).get(order.id) as
       | { receipt_number: string; issued_at: string }
       | undefined;
-    const entitlement = isFulfilled(order)
-      ? (db
-          .prepare(`SELECT * FROM download_entitlements WHERE order_id = ? AND revoked = 0 ORDER BY created_at DESC LIMIT 1`)
-          .get(order.id) as Record<string, unknown> | undefined)
-      : undefined;
-    const serviceProject = db
+    const fulfilled = isFulfilled(order);
+    const downloads = new Map((fulfilled ? currentDownloads(String(order.id)) : []).map((d) => [d.beat_id, { ...d, ...downloadUrls(d.token) }]));
+    const items = beatItemsOf(String(order.id)).map((i) => ({
+      id: i.id,
+      title: i.title,
+      slug: i.slug,
+      bpm: i.bpm,
+      musical_key: i.musical_key,
+      cover_url: i.cover_url,
+      license_slug: i.license_slug,
+      license_name: i.license_name,
+      price_usd: i.unit_price_usd,
+      paid_usd: i.paid_usd,
+      download: downloads.get(i.beat_id) || null,
+    }));
+        const serviceProject = db
       .prepare(`SELECT * FROM service_projects WHERE order_id = ?`)
       .get(order.id) as Record<string, unknown> | undefined;
     const uploads = serviceProject
@@ -598,17 +615,8 @@ export function createApiRouter(): express.Router {
         youtube_url: sanitizeSocialUrl(String(allSettings.youtube_url || '')),
         beatstars_url: sanitizeSocialUrl(String(allSettings.beatstars_url || '')),
       },
-      entitlement: entitlement
-        ? {
-            token: entitlement.token,
-            expires_at: entitlement.expires_at,
-            download_count: entitlement.download_count,
-            max_downloads: entitlement.max_downloads,
-            mp3_url: `/api/downloads/${entitlement.token}/mp3`,
-            wav_url: `/api/downloads/${entitlement.token}/wav`,
-            zip_url: `/api/downloads/${entitlement.token}/zip`,
-          }
-        : null,
+      items,
+      entitlement: items[0]?.download || null,
       serviceProject: serviceProject
         ? {
             ...Object.fromEntries(PROJECT_PUBLIC_FIELDS.map((k) => [k, serviceProject[k] ?? null])),
@@ -631,34 +639,17 @@ export function createApiRouter(): express.Router {
       return;
     }
     const db = getDb();
-    const newToken = crypto.randomBytes(24).toString('hex');
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    const nowIso = new Date().toISOString();
-
-    db.prepare(`UPDATE download_entitlements SET revoked = 1 WHERE order_id = ?`).run(auth.order.id);
-    db.prepare(
-      `INSERT INTO download_entitlements (id, order_id, beat_id, customer_email, token, mp3_allowed, wav_allowed, zip_allowed, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, 1, 1, 1, ?, ?)`,
-    ).run(
-      crypto.randomUUID(),
-      auth.order.id,
-      auth.order.beat_id,
-      auth.order.customer_email,
-      newToken,
-      expiresAt,
-      nowIso,
-    );
-
-    res.json({
-      token: newToken,
-      expires_at: expiresAt,
-      mp3_url: `/api/downloads/${newToken}/mp3`,
-      wav_url: `/api/downloads/${newToken}/wav`,
-      zip_url: `/api/downloads/${newToken}/zip`,
-    });
+    const orderId = String(auth.order.id);
+    db.transaction(() => {
+      db.prepare(`UPDATE download_entitlements SET revoked = 1 WHERE order_id = ?`).run(orderId);
+      issueDownloads({ id: orderId, customer_email: String(auth.order!.customer_email) }, beatItemsOf(orderId).map((i) => i.beat_id));
+    })();
+    const downloads = currentDownloads(orderId).map((d) => ({ beat_id: d.beat_id, token: d.token, expires_at: d.expires_at, ...downloadUrls(d.token) }));
+    // The first beat is repeated at the top level for links made before orders could hold several beats.
+    res.json({ ...downloads[0], downloads });
   });
 
-  router.get('/downloads/:token/:format', (req, res) => {
+    router.get('/downloads/:token/:format', (req, res) => {
     const format = req.params.format.toLowerCase();
     if (!['mp3', 'wav', 'zip'].includes(format)) {
       res.status(400).json({ error: 'Unsupported download format.' });
@@ -739,18 +730,14 @@ export function createApiRouter(): express.Router {
             | undefined)
         : undefined;
 
-    const productName =
+    const items =
       order.item_type === 'beat_license'
-        ? String(order.beat_title || 'Instrumental')
-        : order.service_slug === 'mix_master'
-          ? 'Mix & Master Service'
-          : 'Custom Beat Lease';
-    const productType =
-      order.item_type === 'beat_license'
-        ? String(order.license_name || 'Beat License')
-        : order.service_slug === 'mix_master'
-          ? 'Mixing & Mastering Engineering'
-          : 'Bespoke Instrumental Production';
+        ? beatItemsOf(String(order.id)).map((i) => ({ name: i.title, type: i.license_name, priceUsd: i.unit_price_usd }))
+        : [
+            order.service_slug === 'mix_master'
+              ? { name: 'Mix & Master Service', type: 'Mixing & Mastering Engineering', priceUsd: Number(order.subtotal_usd) }
+              : { name: 'Custom Beat Lease', type: 'Bespoke Instrumental Production', priceUsd: Number(order.subtotal_usd) },
+          ];
 
     const pdf = await buildReceiptPdfBuffer({
       receiptNumber: receipt?.receipt_number || `RCPT-${order.order_number}`,
@@ -758,9 +745,7 @@ export function createApiRouter(): express.Router {
       issuedAt: receipt?.issued_at || String(order.paid_at || order.created_at),
       customerName: String(order.customer_name),
       customerEmail: String(order.customer_email),
-      productName,
-      productType,
-      quantity: 1,
+      items,
       subtotalUsd: Number(order.subtotal_usd),
       discountUsd: Number(order.discount_usd || 0),
       taxUsd: Number(order.tax_usd || 0),
@@ -823,35 +808,17 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const snapshot = safeJsonParse<{
-      licenseName: string;
-      licenseVersion: number;
-      terms: Record<string, string>;
-      contractTemplate: string;
-    }>(order.accepted_terms_snapshot_json as string, {
-      licenseName: String(order.license_name || 'Beat License'),
-      licenseVersion: 1,
-      terms: {} as Record<string, string>,
-      contractTemplate: 'prod.dil0 License Agreement for {{BEAT_TITLE}} — Order {{ORDER_NUMBER}}',
-    });
-
-    const pdf = await buildLicensePdfBuffer({
-      orderNumber: String(order.order_number),
-      effectiveDate: String(order.paid_at || order.created_at),
-      licenseName: snapshot.licenseName,
-      licenseVersion: snapshot.licenseVersion,
-      priceUsd: Number(order.total_usd),
-      customerName: String(order.customer_name),
-      customerEmail: String(order.customer_email),
-      beatTitle: String(order.beat_title || 'Instrumental'),
-      bpm: Number(order.beat_bpm || 140),
-      musicalKey: String(order.beat_key || 'C Minor'),
-      terms: snapshot.terms as never,
-      contractTemplate: snapshot.contractTemplate,
-    });
+    const items = beatItemsOf(String(order.id));
+    const wanted = String(req.query.item || '');
+    const item = wanted ? items.find((i) => i.id === wanted) : items[0];
+    if (!item) {
+      res.status(404).json({ error: 'That beat is not part of this order.' });
+      return;
+    }
+    const pdf = await buildItemLicensePdf(order as never, item);
 
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="prod-dil0-license-${order.order_number}.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${licenseFilename(String(order.order_number), item, items.length > 1)}"`);
     res.send(pdf);
   });
 
@@ -1122,12 +1089,21 @@ export function createApiRouter(): express.Router {
     });
   });
 
+  /** Everything that must be in place before real customers arrive. Reports whether a secret exists, never its value. */
+  router.get('/admin/launch-check', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildLaunchCheck());
+  });
+
   // Orders & Customers
   router.get('/admin/orders', requireAdmin, (_req, res) => {
     const db = getDb();
     const orders = db
       .prepare(
-        `SELECT o.*, b.title as beat_title, b.cover_url as beat_cover_url, l.name as license_name, l.slug as license_slug,
+        `SELECT o.*, b.cover_url as beat_cover_url, l.slug as license_slug,
+                (SELECT group_concat(i.title, ', ') FROM order_items i WHERE i.order_id = o.id AND i.item_type = 'beat_license') AS beat_title,
+                (SELECT group_concat(x.name, ', ') FROM (SELECT DISTINCT l2.name FROM order_items i2 JOIN licenses l2 ON l2.id = i2.license_id WHERE i2.order_id = o.id) x) AS license_name,
+                (SELECT COUNT(*) FROM order_items i WHERE i.order_id = o.id) AS item_count,
                 r.receipt_number
          FROM orders o
          LEFT JOIN beats b ON b.id = o.beat_id

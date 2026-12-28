@@ -292,8 +292,8 @@ function hasExclusiveSale(beatId: string): boolean {
   return Boolean(
     getDb()
       .prepare(
-        `SELECT 1 FROM orders o JOIN licenses l ON l.id = o.license_id
-         WHERE o.beat_id = ? AND l.slug = 'exclusive_lease' AND o.payment_status IN ('paid', 'partially_refunded') LIMIT 1`,
+        `SELECT 1 FROM order_items i JOIN orders o ON o.id = i.order_id
+         WHERE i.item_ref_id = ? AND i.license_slug = 'exclusive_lease' AND o.payment_status IN ('paid', 'partially_refunded') LIMIT 1`,
       )
       .get(beatId),
   );
@@ -503,7 +503,7 @@ export function adminBeatRoutes(): express.Router {
       return;
     }
 
-    if (db.prepare(`SELECT 1 FROM orders WHERE beat_id = ? LIMIT 1`).get(beat.id)) {
+    if (db.prepare(`SELECT 1 FROM order_items WHERE item_ref_id = ? LIMIT 1`).get(beat.id)) {
       res.status(409).json({ error: 'This beat has customer orders, so its record, files and licenses must be kept. It stays hidden from the store.' });
       return;
     }

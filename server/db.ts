@@ -599,6 +599,31 @@ export async function initDatabase(): Promise<Database.Database> {
         CREATE INDEX IF NOT EXISTS idx_visitors_first_seen ON site_visitors(first_seen_at);
       `,
     },
+    {
+      // One order can hold several beats, each with its own license, agreed terms and share of the total.
+      name: '004_cart_orders',
+      sql: `
+        ALTER TABLE order_items ADD COLUMN license_id TEXT REFERENCES licenses(id);
+        ALTER TABLE order_items ADD COLUMN license_slug TEXT;
+        ALTER TABLE order_items ADD COLUMN terms_snapshot_json TEXT;
+        ALTER TABLE order_items ADD COLUMN paid_usd REAL NOT NULL DEFAULT 0;
+        ALTER TABLE discount_codes ADD COLUMN min_subtotal_usd REAL NOT NULL DEFAULT 0;
+
+        INSERT INTO order_items (id, order_id, item_type, item_ref_id, title, subtitle, unit_price_usd, quantity, total_usd)
+          SELECT 'item_' || o.id, o.id, 'beat_license', o.beat_id, COALESCE(b.title, 'Beat'), COALESCE(l.name, 'Beat License'), o.subtotal_usd, 1, o.subtotal_usd
+          FROM orders o LEFT JOIN beats b ON b.id = o.beat_id LEFT JOIN licenses l ON l.id = o.license_id
+          WHERE o.beat_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.id);
+
+        UPDATE order_items SET
+          license_id = (SELECT o.license_id FROM orders o WHERE o.id = order_items.order_id),
+          license_slug = (SELECT l.slug FROM orders o JOIN licenses l ON l.id = o.license_id WHERE o.id = order_items.order_id),
+          terms_snapshot_json = (SELECT o.accepted_terms_snapshot_json FROM orders o WHERE o.id = order_items.order_id),
+          paid_usd = (SELECT o.total_usd FROM orders o WHERE o.id = order_items.order_id);
+
+        CREATE INDEX idx_order_items_order ON order_items(order_id);
+        CREATE INDEX idx_order_items_ref ON order_items(item_ref_id);
+      `,
+    },
   ];
 
   const pending = migrations.filter((m) => !applied.has(m.name));

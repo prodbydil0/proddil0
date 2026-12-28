@@ -7,9 +7,7 @@ export interface ReceiptPdfInput {
   issuedAt: string;
   customerName: string;
   customerEmail: string;
-  productName: string;
-  productType: string;
-  quantity: number;
+  items: Array<{ name: string; type: string; priceUsd: number }>;
   subtotalUsd: number;
   discountUsd: number;
   taxUsd: number;
@@ -99,19 +97,30 @@ export function buildReceiptPdfBuffer(input: ReceiptPdfInput): Promise<Buffer> {
     doc.text('AMOUNT', 450, tableTop, { width: 91, align: 'right' });
     doc.moveTo(54, tableTop + 14).lineTo(doc.page.width - 54, tableTop + 14).strokeColor('#050505').lineWidth(1).stroke();
 
-    const rowTop = tableTop + 26;
-    doc.fillColor('#050505').font('Helvetica-Bold').fontSize(10).text(input.productName, 54, rowTop, { width: 185 });
-    doc.font('Helvetica').fontSize(9.5).text(input.productType, 250, rowTop, { width: 145 });
-    doc.text(String(input.quantity), 405, rowTop, { width: 35, align: 'right' });
-    doc.font('Helvetica-Bold').text(`$${input.subtotalUsd.toFixed(2)} ${input.currency}`, 450, rowTop, {
-      width: 91,
-      align: 'right',
-    });
-
-    doc.moveTo(54, rowTop + 34).lineTo(doc.page.width - 54, rowTop + 34).strokeColor('#E0E0E0').lineWidth(1).stroke();
+    let rowTop = tableTop + 26;
+    for (const item of input.items) {
+      if (rowTop > 700) {
+        doc.addPage();
+        doc.rect(0, 0, doc.page.width, doc.page.height).fill('#FAFAFA');
+        rowTop = 60;
+      }
+      doc.fillColor('#050505').font('Helvetica-Bold').fontSize(10).text(item.name, 54, rowTop, { width: 185 });
+      const height = Math.max(24, doc.y - rowTop + 10);
+      doc.font('Helvetica').fontSize(9.5).text(item.type, 250, rowTop, { width: 145 });
+      doc.text('1', 405, rowTop, { width: 35, align: 'right' });
+      doc.font('Helvetica-Bold').text(`$${item.priceUsd.toFixed(2)} ${input.currency}`, 450, rowTop, { width: 91, align: 'right' });
+      doc.moveTo(54, rowTop + height).lineTo(doc.page.width - 54, rowTop + height).strokeColor('#E0E0E0').lineWidth(1).stroke();
+      rowTop += height + 10;
+    }
+    // Totals, delivery notes and the closing lines need about 330 points. Long orders continue on a new page.
+    if (rowTop > 470) {
+      doc.addPage();
+      doc.rect(0, 0, doc.page.width, doc.page.height).fill('#FAFAFA');
+      rowTop = 60;
+    }
 
     // Totals
-    let totY = rowTop + 50;
+    let totY = rowTop + 6;
     doc.fillColor('#555555').font('Helvetica').fontSize(9.5);
     doc.text('Subtotal', 360, totY);
     doc.text(`$${input.subtotalUsd.toFixed(2)} ${input.currency}`, 450, totY, { width: 91, align: 'right' });
@@ -144,7 +153,7 @@ export function buildReceiptPdfBuffer(input: ReceiptPdfInput): Promise<Buffer> {
         .font('Helvetica')
         .fontSize(9)
         .text(
-          'Your untagged MP3, untagged WAV, trackout stems ZIP, and executed PDF license agreement are available via your secure prod.dil0 order page. Download links are time-limited for security and can be regenerated anytime using your order number and email address.',
+          'The untagged MP3, WAV, stems ZIP and PDF license agreement of every beat on this receipt are available via your secure prod.dil0 order page. Download links are time-limited for security and can be regenerated anytime using your order number and email address.',
           70,
           notesTop + 32,
           { width: doc.page.width - 140, lineGap: 3 },

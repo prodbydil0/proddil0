@@ -10,6 +10,8 @@ import { discountsAvailable, type DiscountRow } from './discounts';
 
 /** Test payments never count as revenue. */
 const PAID_SQL = `payment_status IN ('paid', 'partially_refunded') AND is_demo = 0`;
+/** What one line of an order brought in. A partial refund is shared by the lines in proportion to their price. */
+const ITEM_NET_SQL = `i.paid_usd * (1 - o.refunded_usd / o.total_usd)`;
 
 export function recordPlay(beatId: string, sessionId: string): boolean {
   const db = getDb();
@@ -57,6 +59,14 @@ function buildInsights(days: number | null) {
 
   return {
     range_days: days,
+    catalog: one<Record<string, number>>(
+      `SELECT SUM(${PUBLIC_BEAT_SQL}) AS published, SUM(status = 'draft') AS drafts, SUM(status IN ('published', 'draft') AND release_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AS scheduled,
+              SUM(status = 'sold_exclusively') AS sold, SUM(play_count) AS plays_all_time FROM beats WHERE status != 'deleted'`,
+    ),
+    active_promo_codes: one<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM discount_codes WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?) AND (max_uses IS NULL OR used_count < max_uses)`,
+      new Date().toISOString(),
+    ).n,
     revenue: Number((sales.revenue || 0).toFixed(2)),
     paid_orders: sales.orders,
     checkouts_started: started,
@@ -66,17 +76,22 @@ function buildInsights(days: number | null) {
     conversion_rate: visitors ? sales.orders / visitors : null,
     daily,
     by_product: many(
-      `SELECT COALESCE(l.name, s.name, 'Other') AS name, COUNT(*) AS orders, SUM(o.total_usd - o.refunded_usd) AS revenue
-       FROM orders o LEFT JOIN licenses l ON l.id = o.license_id LEFT JOIN service_configs s ON s.slug = o.service_slug
+      `SELECT COALESCE(l.name, s.name, 'Other') AS name, COUNT(*) AS orders, SUM(${ITEM_NET_SQL}) AS revenue
+       FROM order_items i JOIN orders o ON o.id = i.order_id LEFT JOIN licenses l ON l.id = i.license_id LEFT JOIN service_configs s ON s.slug = o.service_slug
        WHERE o.payment_status IN ('paid', 'partially_refunded') AND o.is_demo = 0 AND o.paid_at >= ? GROUP BY COALESCE(l.name, s.name, 'Other') ORDER BY revenue DESC`,
       since,
     ),
     most_played: many(
-      `SELECT b.id, b.title, b.cover_url, COUNT(*) AS plays FROM play_events p JOIN beats b ON b.id = p.beat_id WHERE p.created_at >= ? GROUP BY b.id ORDER BY plays DESC, b.title LIMIT 6`,
+      `SELECT b.id, b.title, b.cover_url, b.status, COUNT(*) AS plays,
+              (SELECT COUNT(*) FROM order_items i JOIN orders o ON o.id = i.order_id WHERE i.item_ref_id = b.id AND o.payment_status IN ('paid', 'partially_refunded') AND o.is_demo = 0 AND o.paid_at >= ?) AS sales,
+              (SELECT COALESCE(SUM(${ITEM_NET_SQL}), 0) FROM order_items i JOIN orders o ON o.id = i.order_id WHERE i.item_ref_id = b.id AND o.payment_status IN ('paid', 'partially_refunded') AND o.is_demo = 0 AND o.paid_at >= ?) AS revenue
+       FROM play_events p JOIN beats b ON b.id = p.beat_id WHERE p.created_at >= ? GROUP BY b.id ORDER BY plays DESC, b.title LIMIT 10`,
+      since,
+      since,
       since,
     ),
     best_selling: many(
-      `SELECT b.id, b.title, b.cover_url, COUNT(*) AS orders, SUM(o.total_usd - o.refunded_usd) AS revenue FROM orders o JOIN beats b ON b.id = o.beat_id
+      `SELECT b.id, b.title, b.cover_url, COUNT(*) AS orders, SUM(${ITEM_NET_SQL}) AS revenue FROM order_items i JOIN orders o ON o.id = i.order_id JOIN beats b ON b.id = i.item_ref_id
        WHERE o.payment_status IN ('paid', 'partially_refunded') AND o.is_demo = 0 AND o.paid_at >= ? GROUP BY b.id ORDER BY revenue DESC LIMIT 6`,
       since,
     ),
@@ -104,9 +119,11 @@ function buildInsights(days: number | null) {
 }
 
 const EXPORTS: Record<string, string> = {
-  orders: `SELECT o.order_number, o.created_at, o.paid_at, o.payment_status, o.customer_name, o.customer_email, o.item_type, b.title AS beat, l.name AS license,
+  orders: `SELECT o.order_number, o.created_at, o.paid_at, o.payment_status, o.customer_name, o.customer_email, o.item_type,
+             (SELECT group_concat(i.title, '; ') FROM order_items i WHERE i.order_id = o.id AND i.item_type = 'beat_license') AS beats,
+             (SELECT group_concat(l.name, '; ') FROM order_items i JOIN licenses l ON l.id = i.license_id WHERE i.order_id = o.id) AS licenses,
              o.service_slug AS service, o.subtotal_usd, o.discount_usd, o.discount_code, o.total_usd, o.refunded_usd, o.currency, o.paypal_order_id, o.paypal_capture_id, r.receipt_number, o.is_demo
-           FROM orders o LEFT JOIN beats b ON b.id = o.beat_id LEFT JOIN licenses l ON l.id = o.license_id LEFT JOIN receipts r ON r.order_id = o.id ORDER BY o.created_at DESC`,
+           FROM orders o LEFT JOIN receipts r ON r.order_id = o.id ORDER BY o.created_at DESC`,
   customers: `SELECT customer_email, MAX(customer_name) AS customer_name, COUNT(*) AS orders_total, SUM(${PAID_SQL}) AS orders_paid,
                 SUM(CASE WHEN ${PAID_SQL} THEN total_usd - refunded_usd ELSE 0 END) AS total_spent_usd, MIN(created_at) AS first_order, MAX(created_at) AS last_order
               FROM orders GROUP BY customer_email ORDER BY last_order DESC`,
@@ -131,6 +148,7 @@ const discountSchema = z.object({
   kind: z.enum(['percent', 'fixed']),
   amount: z.number().positive('The discount must be more than zero.'),
   applies_to: z.enum(['all', 'basic_lease', 'exclusive_lease', 'mix_master', 'custom_beat']).default('all'),
+  min_subtotal_usd: z.number().min(0).max(100000).default(0),
   max_uses: z.number().int().positive().nullish(),
   expires_at: z.string().nullish(),
 });
@@ -229,12 +247,13 @@ export function adminInsightRoutes(): express.Router {
     }
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
-    db.prepare(`INSERT INTO discount_codes (id, code, kind, amount, applies_to, max_uses, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    db.prepare(`INSERT INTO discount_codes (id, code, kind, amount, applies_to, min_subtotal_usd, max_uses, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       id,
       d.code,
       d.kind,
       d.amount,
       d.applies_to,
+      d.min_subtotal_usd,
       d.max_uses ?? null,
       expires?.toISOString() || null,
       now,
@@ -245,10 +264,37 @@ export function adminInsightRoutes(): express.Router {
   });
   router.patch('/discounts/:id', (req, res) => {
     const db = getDb();
-    const changed = db.prepare(`UPDATE discount_codes SET active = ?, updated_at = ? WHERE id = ?`).run(req.body?.active ? 1 : 0, new Date().toISOString(), req.params.id);
-    res.status(changed.changes ? 200 : 404).json(changed.changes ? { updated: true } : { error: 'Code not found.' });
+    const known = db.prepare(`SELECT * FROM discount_codes WHERE id = ?`).get(req.params.id) as DiscountRow | undefined;
+    if (!known) {
+      res.status(404).json({ error: 'Code not found.' });
+      return;
+    }
+    // Only the fields that were sent change. The code itself stays, because past orders refer to it.
+    const parsed = discountSchema.omit({ code: true }).partial().extend({ active: z.boolean().optional() }).safeParse(req.body);
+    const sent = (key: string) => Object.prototype.hasOwnProperty.call(req.body || {}, key);
+    const d = parsed.data;
+    const kind = (sent('kind') && d?.kind) || known.kind;
+    const amount = (sent('amount') && d?.amount) || known.amount;
+    const expires = sent('expires_at') ? (d?.expires_at ? new Date(d.expires_at) : null) : known.expires_at ? new Date(known.expires_at) : null;
+    if (!d || (kind === 'percent' && amount > 95) || (expires && Number.isNaN(expires.getTime()))) {
+      res.status(400).json({ error: parsed.error?.issues[0]?.message || (kind === 'percent' && amount > 95 ? 'A percentage discount can be at most 95.' : 'The expiry date is not valid.') });
+      return;
+    }
+    db.prepare(`UPDATE discount_codes SET kind = ?, amount = ?, applies_to = ?, min_subtotal_usd = ?, max_uses = ?, expires_at = ?, active = ?, updated_at = ? WHERE id = ?`).run(
+      kind,
+      amount,
+      (sent('applies_to') && d.applies_to) || known.applies_to,
+      sent('min_subtotal_usd') ? (d.min_subtotal_usd ?? 0) : known.min_subtotal_usd,
+      sent('max_uses') ? (d.max_uses ?? null) : known.max_uses,
+      expires?.toISOString() || null,
+      sent('active') ? (d.active ? 1 : 0) : known.active,
+      new Date().toISOString(),
+      known.id,
+    );
+    logAdminAudit(db, 'DISCOUNT_UPDATED', 'discount', known.id, { code: known.code }, req.ip || '');
+    res.json({ updated: true, discount: db.prepare(`SELECT * FROM discount_codes WHERE id = ?`).get(known.id) });
   });
-  router.delete('/discounts/:id', (req, res) => {
+    router.delete('/discounts/:id', (req, res) => {
     const changed = getDb().prepare(`DELETE FROM discount_codes WHERE id = ? AND used_count = 0`).run(req.params.id);
     res.status(changed.changes ? 200 : 409).json(changed.changes ? { deleted: true } : { error: 'A used code is kept for your records. Turn it off instead.' });
   });

@@ -3,6 +3,7 @@ import { getDb, generateOrderNumber, generateReceiptNumber, logAdminAudit } from
 import { sendOrderConfirmedEmails, sendServiceNotificationEmail, getEmailConfig } from './email';
 import { isGeneratedAssetPath } from './storage';
 import { resolveDiscount } from './discounts';
+import { beatItemsOf, issueDownloads } from './orderItems';
 
 export const PAYPAL_PUBLIC_CLIENT_ID =
   process.env.PAYPAL_CLIENT_ID?.trim() ||
@@ -113,6 +114,8 @@ export function releaseExpiredReservations(): number {
 
 export interface CreateCheckoutInput {
   itemType: 'beat_license' | 'service';
+  /** Everything in the cart. A single beat may also come as beatId and licenseSlug. */
+  items?: Array<{ beatId: string; licenseSlug: 'basic_lease' | 'exclusive_lease' }>;
   beatId?: string;
   licenseSlug?: 'basic_lease' | 'exclusive_lease';
   serviceSlug?: 'mix_master' | 'custom_beat';
@@ -162,6 +165,52 @@ export function getPurchaseBlocker(beat: BeatSaleState): { code: string; message
 }
 
 const RESERVATION_MS = 15 * 60 * 1000;
+export const MAX_CART_ITEMS = 20;
+
+interface LicenseRow {
+  id: string;
+  slug: 'basic_lease' | 'exclusive_lease';
+  name: string;
+  price_usd: number;
+  fixed_hosted_button_price_usd: number;
+  paypal_hosted_button_id: string;
+  terms_json: string;
+  contract_template: string;
+  current_version: number;
+}
+
+/** Checks every beat and license in the cart. Nothing is written until all of them pass. */
+function loadCartLines(db: ReturnType<typeof getDb>, wanted: NonNullable<CreateCheckoutInput['items']>, sessionToken: string, nowIso: string) {
+  if (!wanted.length) throw new CheckoutError('Beat ID and license type are required.', 400);
+  if (wanted.length > MAX_CART_ITEMS) throw new CheckoutError(`An order can hold up to ${MAX_CART_ITEMS} beats. Split the cart in two.`, 400);
+  if (new Set(wanted.map((w) => w.beatId)).size !== wanted.length) throw new CheckoutError('The same beat is in the cart twice. Keep one license per beat.', 400);
+  const named = (title: string, message: string) => (wanted.length > 1 ? `${title}: ${message}` : message);
+
+  return wanted.map((w) => {
+    const beat = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(w.beatId) as
+      | ({ id: string; title: string; bpm: number; musical_key: string } & BeatSaleState)
+      | undefined;
+    if (!beat) throw new CheckoutError('This beat is not available for licensing.', 409, 'unavailable');
+    const blocker = getPurchaseBlocker(beat);
+    if (blocker) throw new CheckoutError(named(beat.title, blocker.message), 409, blocker.code);
+
+    const held = db
+      .prepare(`SELECT session_token FROM exclusive_reservations WHERE beat_id = ? AND status = 'active' AND expires_at > ?`)
+      .get(beat.id, nowIso) as { session_token: string } | undefined;
+    if (held && held.session_token !== sessionToken) {
+      throw new CheckoutError(
+        named(beat.title, 'Another artist is checking out an exclusive license for this beat right now. If they do not finish, it opens again within 15 minutes.'),
+        409,
+      );
+    }
+    const license = db.prepare(`SELECT * FROM licenses WHERE slug = ?`).get(w.licenseSlug) as LicenseRow | undefined;
+    if (!license) throw new CheckoutError('Selected license tier not found.', 404);
+    const version = db.prepare(`SELECT id FROM license_versions WHERE license_id = ? AND version = ?`).get(license.id, license.current_version) as
+      | { id: string }
+      | undefined;
+    return { beat, license, versionId: version?.id || null };
+  });
+}
 
 export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
   const db = getDb();
@@ -181,138 +230,95 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
     const orderNumber = generateOrderNumber(db);
 
     if (input.itemType === 'beat_license') {
-      if (!input.beatId || !input.licenseSlug) {
-        throw new CheckoutError('Beat ID and license type are required.', 400);
+      const single = input.beatId && input.licenseSlug ? [{ beatId: input.beatId, licenseSlug: input.licenseSlug }] : [];
+      const lines = loadCartLines(db, input.items?.length ? input.items : single, input.sessionToken, nowIso);
+      const first = lines[0];
+
+      if (!ordersApiEnabled && !isDemoModeAllowed() && lines.length > 1) {
+        // A Hosted Button charges one fixed price, so it cannot collect a cart total.
+        throw new CheckoutError('Several beats cannot be paid together on this store yet. Check out one beat at a time.', 409, 'cart_unavailable');
       }
-      const beat = db.prepare(`SELECT * FROM beats WHERE id = ?`).get(input.beatId) as
-        | ({
-            id: string;
-            title: string;
-            bpm: number;
-            musical_key: string;
-          } & BeatSaleState)
-        | undefined;
-
-      if (!beat) throw new CheckoutError('This beat is not available for licensing.', 409, 'unavailable');
-      const blocker = getPurchaseBlocker(beat);
-      if (blocker) throw new CheckoutError(blocker.message, 409, blocker.code);
-
-      // Check active exclusive checkout reservations by another session
-      const activeRes = db
-        .prepare(
-          `SELECT * FROM exclusive_reservations
-           WHERE beat_id = ? AND status = 'active' AND expires_at > ?`,
-        )
-        .get(beat.id, nowIso) as { id: string; session_token: string; expires_at: string } | undefined;
-
-      if (activeRes && activeRes.session_token !== input.sessionToken) {
-        throw new CheckoutError('Another artist is checking out an exclusive license for this beat right now. If they do not finish, it opens again within 15 minutes.', 409);
-      }
-
-      const license = db
-        .prepare(`SELECT * FROM licenses WHERE slug = ?`)
-        .get(input.licenseSlug) as
-        | {
-            id: string;
-            slug: 'basic_lease' | 'exclusive_lease';
-            name: string;
-            price_usd: number;
-            fixed_hosted_button_price_usd: number;
-            paypal_hosted_button_id: string;
-            terms_json: string;
-            contract_template: string;
-            current_version: number;
-          }
-        | undefined;
-
-      if (!license) {
-        throw new CheckoutError('Selected license tier not found.', 404);
-      }
-
       // Price synchronization safeguard for static Hosted Buttons
-      if (
-        !ordersApiEnabled &&
-        Math.abs(license.price_usd - license.fixed_hosted_button_price_usd) > 0.001
-      ) {
+      if (!ordersApiEnabled && lines.length === 1 && Math.abs(first.license.price_usd - first.license.fixed_hosted_button_price_usd) > 0.001) {
         throw new CheckoutError('Checkout for this license is paused while its price is being updated. Please try again later or contact support.', 409);
       }
 
-      const latestVersion = db
-        .prepare(
-          `SELECT id FROM license_versions WHERE license_id = ? AND version = ?`,
-        )
-        .get(license.id, license.current_version) as { id: string } | undefined;
+      const subtotalUsd = Math.round(lines.reduce((sum, l) => sum + l.license.price_usd, 0) * 100) / 100;
+      const discount = resolveDiscount(db, input.discountCode, lines.map((l) => ({ target: l.license.slug, priceUsd: l.license.price_usd })));
+      const totalUsd = discount ? discount.totalUsd : subtotalUsd;
+      const snapshots = lines.map(({ license }) =>
+        JSON.stringify({
+          licenseName: license.name,
+          licenseVersion: license.current_version,
+          terms: JSON.parse(license.terms_json),
+          contractTemplate: license.contract_template,
+        }),
+      );
 
-      const snapshot = {
-        licenseName: license.name,
-        licenseVersion: license.current_version,
-        terms: JSON.parse(license.terms_json),
-        contractTemplate: license.contract_template,
-      };
-
-      const discount = resolveDiscount(db, input.discountCode, license.slug, license.price_usd);
-      const totalUsd = discount ? discount.totalUsd : license.price_usd;
-
+      // The order row keeps the first beat, which is all that single-beat orders ever need. order_items holds the full list.
       db.prepare(
         `INSERT INTO orders (id, order_number, item_type, beat_id, license_id, license_version_id, customer_name, customer_email, subtotal_usd, discount_usd, discount_code, session_token, tax_usd, total_usd, currency, payment_method, payment_status, paypal_hosted_button_id, accepted_terms_at, accepted_terms_snapshot_json, created_at, updated_at)
          VALUES (?, ?, 'beat_license', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'USD', 'paypal', 'pending', ?, ?, ?, ?, ?)`,
       ).run(
         orderId,
         orderNumber,
-        beat.id,
-        license.id,
-        latestVersion?.id || null,
+        first.beat.id,
+        first.license.id,
+        first.versionId,
         input.customerName.trim(),
         input.customerEmail.trim().toLowerCase(),
-        license.price_usd,
+        subtotalUsd,
         discount?.discountUsd || 0,
         discount?.code || null,
         input.sessionToken,
         totalUsd,
-        license.paypal_hosted_button_id,
+        lines.length === 1 ? first.license.paypal_hosted_button_id : '',
         nowIso,
-        JSON.stringify(snapshot),
+        snapshots[0],
         nowIso,
         nowIso,
       );
 
-      db.prepare(
-        `INSERT INTO order_items (id, order_id, item_type, item_ref_id, title, subtitle, unit_price_usd, quantity, total_usd, metadata_json)
-         VALUES (?, ?, 'beat_license', ?, ?, ?, ?, 1, ?, ?)`,
-      ).run(
-        crypto.randomUUID(),
-        orderId,
-        beat.id,
-        beat.title,
-        `${license.name} (${beat.bpm} BPM · ${beat.musical_key})`,
-        license.price_usd,
-        license.price_usd,
-        JSON.stringify({ bpm: beat.bpm, musicalKey: beat.musical_key, licenseSlug: license.slug }),
+      const addItem = db.prepare(
+        `INSERT INTO order_items (id, order_id, item_type, item_ref_id, title, subtitle, unit_price_usd, quantity, total_usd, metadata_json, license_id, license_slug, terms_snapshot_json, paid_usd)
+         VALUES (?, ?, 'beat_license', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
       );
-
-      if (license.slug === 'exclusive_lease') {
+      lines.forEach(({ beat, license }, i) => {
+        addItem.run(
+          crypto.randomUUID(),
+          orderId,
+          beat.id,
+          beat.title,
+          `${license.name} (${beat.bpm} BPM · ${beat.musical_key})`,
+          license.price_usd,
+          license.price_usd,
+          JSON.stringify({ bpm: beat.bpm, musicalKey: beat.musical_key, licenseSlug: license.slug }),
+          license.id,
+          license.slug,
+          snapshots[i],
+          discount ? discount.lineTotals[i] : license.price_usd,
+        );
+        if (license.slug !== 'exclusive_lease') return;
         // Release any prior active reservation owned by the same session on this beat
-        db.prepare(
-          `UPDATE exclusive_reservations SET status = 'released' WHERE beat_id = ? AND session_token = ? AND status = 'active'`,
-        ).run(beat.id, input.sessionToken);
-
+        db.prepare(`UPDATE exclusive_reservations SET status = 'released' WHERE beat_id = ? AND session_token = ? AND status = 'active'`).run(beat.id, input.sessionToken);
         db.prepare(
           `INSERT INTO exclusive_reservations (id, beat_id, order_id, session_token, status, expires_at, created_at)
            VALUES (?, ?, ?, ?, 'active', ?, ?)`,
         ).run(crypto.randomUUID(), beat.id, orderId, input.sessionToken, reservationExpiresIso, nowIso);
-      }
+      });
 
       return {
         orderId,
         orderNumber,
         itemType: 'beat_license' as const,
-        productName: beat.title,
-        productSubtitle: license.name,
-        subtotalUsd: license.price_usd,
+        productName: lines.length === 1 ? first.beat.title : `${lines.length} beats`,
+        productSubtitle: lines.length === 1 ? first.license.name : lines.map((l) => l.beat.title).join(', '),
+        itemCount: lines.length,
+        subtotalUsd,
         discountUsd: discount?.discountUsd || 0,
         totalUsd,
-        hostedButtonId: license.paypal_hosted_button_id,
-        reservationExpiresAt: license.slug === 'exclusive_lease' ? reservationExpiresIso : null,
+        hostedButtonId: lines.length === 1 ? first.license.paypal_hosted_button_id : '',
+        reservationExpiresAt: lines.some((l) => l.license.slug === 'exclusive_lease') ? reservationExpiresIso : null,
       };
     }
 
@@ -340,7 +346,7 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
       throw new CheckoutError('Checkout for this service is paused while its price is being updated. Please try again later or contact support.', 409);
     }
 
-    const discount = resolveDiscount(db, input.discountCode, svc.slug, svc.price_usd);
+    const discount = resolveDiscount(db, input.discountCode, [{ target: svc.slug, priceUsd: svc.price_usd }]);
     const totalUsd = discount ? discount.totalUsd : svc.price_usd;
 
     db.prepare(
@@ -365,8 +371,8 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
     );
 
     db.prepare(
-      `INSERT INTO order_items (id, order_id, item_type, item_ref_id, title, subtitle, unit_price_usd, quantity, total_usd, metadata_json)
-       VALUES (?, ?, 'service', ?, ?, ?, ?, 1, ?, ?)`,
+      `INSERT INTO order_items (id, order_id, item_type, item_ref_id, title, subtitle, unit_price_usd, quantity, total_usd, metadata_json, paid_usd)
+       VALUES (?, ?, 'service', ?, ?, ?, ?, 1, ?, ?, ?)`,
     ).run(
       crypto.randomUUID(),
       orderId,
@@ -376,6 +382,7 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
       svc.price_usd,
       svc.price_usd,
       JSON.stringify(input.serviceDetails || {}),
+      totalUsd,
     );
 
     const d = input.serviceDetails || {};
@@ -418,12 +425,10 @@ export function createPendingCheckoutOrder(input: CreateCheckoutInput) {
   return tx.immediate();
 }
 
-interface PayableOrderRow extends BeatSaleState {
+interface PayableOrderRow {
   id: string;
   order_number: string;
   item_type: 'beat_license' | 'service';
-  beat_id: string | null;
-  license_slug: string | null;
   total_usd: number;
   currency: string;
   payment_status: string;
@@ -435,13 +440,9 @@ interface PayableOrderRow extends BeatSaleState {
 function loadPayableOrder(orderNumber: string): PayableOrderRow {
   const row = getDb()
     .prepare(
-      `SELECT o.id, o.order_number, o.item_type, o.beat_id, o.total_usd, o.currency, o.payment_status, o.paypal_order_id, o.session_token,
-              l.slug AS license_slug, b.status, b.is_vault, b.release_at, b.private_mp3_path, b.private_wav_path, b.private_zip_path,
-              (SELECT i.title || ' · ' || i.subtitle FROM order_items i WHERE i.order_id = o.id LIMIT 1) AS product_label
-       FROM orders o
-       LEFT JOIN licenses l ON l.id = o.license_id
-       LEFT JOIN beats b ON b.id = o.beat_id
-       WHERE o.order_number = ?`,
+      `SELECT o.id, o.order_number, o.item_type, o.total_usd, o.currency, o.payment_status, o.paypal_order_id, o.session_token,
+              (SELECT group_concat(i.title || ' · ' || i.subtitle, ', ') FROM order_items i WHERE i.order_id = o.id) AS product_label
+       FROM orders o WHERE o.order_number = ?`,
     )
     .get(orderNumber) as PayableOrderRow | undefined;
   if (!row) throw new CheckoutError('Order not found.', 404, 'not_found');
@@ -467,8 +468,8 @@ function assertOrderCanBePaid(orderNumber: string): PayableOrderRow {
       }
       const nowIso = new Date().toISOString();
 
-      if (order.item_type === 'beat_license' && order.beat_id) {
-        const blocker = getPurchaseBlocker(order);
+      for (const item of beatItemsOf(order.id)) {
+        const blocker = getPurchaseBlocker(item);
         if (blocker) throw new CheckoutError(`${blocker.message} You have not been charged.`, 409, blocker.code);
 
         const other = db
@@ -476,21 +477,21 @@ function assertOrderCanBePaid(orderNumber: string): PayableOrderRow {
             `SELECT id FROM exclusive_reservations
              WHERE beat_id = ? AND status = 'active' AND expires_at > ? AND order_id != ? AND session_token != ?`,
           )
-          .get(order.beat_id, nowIso, order.id, order.session_token || '');
+          .get(item.beat_id, nowIso, order.id, order.session_token || '');
         if (other) {
-          throw new CheckoutError('Another artist is checking out an exclusive license for this beat. You have not been charged.', 409, 'reserved');
+          throw new CheckoutError(`Another artist is checking out an exclusive license for ${item.title}. You have not been charged.`, 409, 'reserved');
         }
 
-        if (order.license_slug === 'exclusive_lease') {
+        if (item.license_slug === 'exclusive_lease') {
           const expires = new Date(Date.now() + RESERVATION_MS).toISOString();
           const renewed = db
-            .prepare(`UPDATE exclusive_reservations SET expires_at = ? WHERE order_id = ? AND status = 'active'`)
-            .run(expires, order.id);
+            .prepare(`UPDATE exclusive_reservations SET expires_at = ? WHERE order_id = ? AND beat_id = ? AND status = 'active'`)
+            .run(expires, order.id, item.beat_id);
           if (renewed.changes === 0) {
             db.prepare(
               `INSERT INTO exclusive_reservations (id, beat_id, order_id, session_token, status, expires_at, created_at)
                VALUES (?, ?, ?, ?, 'active', ?, ?)`,
-            ).run(crypto.randomUUID(), order.beat_id, order.id, order.session_token || order.id, expires, nowIso);
+            ).run(crypto.randomUUID(), item.beat_id, order.id, order.session_token || order.id, expires, nowIso);
           }
         }
       }
@@ -771,21 +772,13 @@ export function finalizeVerifiedPayment(params: {
 
     const order = db
       .prepare(
-        `SELECT o.*, l.slug as license_slug, b.status as beat_status, b.exclusive_sold_at as beat_sold_at, b.exclusive_order_id
-         FROM orders o
-         LEFT JOIN licenses l ON l.id = o.license_id
-         LEFT JOIN beats b ON b.id = o.beat_id
-         WHERE o.order_number = ?`,
+        `SELECT * FROM orders WHERE order_number = ?`,
       )
       .get(params.orderNumber) as
       | {
           id: string;
           order_number: string;
           item_type: 'beat_license' | 'service';
-          beat_id: string | null;
-          beat_status?: string;
-          beat_sold_at?: string | null;
-          license_slug?: string;
           service_slug: 'mix_master' | 'custom_beat' | null;
           customer_email: string;
           total_usd: number;
@@ -845,10 +838,12 @@ export function finalizeVerifiedPayment(params: {
     if (configuredMerchantId && params.merchantId && params.merchantId !== configuredMerchantId) {
       throw new CheckoutError('This payment was made to a different PayPal account.', 409, 'merchant_mismatch');
     }
-    if (order.item_type === 'beat_license' && order.beat_status === 'sold_exclusively') {
-      const paidBeforeSale = Boolean(params.capturedAt && order.beat_sold_at && params.capturedAt < order.beat_sold_at);
-      if (order.license_slug === 'exclusive_lease' || !paidBeforeSale) {
-        return holdForReview('The beat was sold exclusively to someone else before this payment arrived. Refund it in PayPal.');
+    const items = beatItemsOf(order.id);
+    for (const item of items) {
+      if (item.status !== 'sold_exclusively') continue;
+      const paidBeforeSale = Boolean(params.capturedAt && item.exclusive_sold_at && params.capturedAt < item.exclusive_sold_at);
+      if (item.license_slug === 'exclusive_lease' || !paidBeforeSale) {
+        return holdForReview(`${item.title} was sold exclusively to someone else before this payment arrived. Refund it in PayPal.`);
       }
     }
 
@@ -876,34 +871,23 @@ export function finalizeVerifiedPayment(params: {
       }),
     );
 
-    if (order.item_type === 'beat_license' && order.beat_id) {
-      db.prepare(
-        `INSERT INTO download_entitlements (id, order_id, beat_id, customer_email, token, mp3_allowed, wav_allowed, zip_allowed, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, 1, 1, 1, ?, ?)`,
-      ).run(
-        crypto.randomUUID(),
-        order.id,
-        order.beat_id,
-        order.customer_email,
-        crypto.randomBytes(24).toString('hex'),
-        new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-        nowIso,
-      );
-
-      if (order.license_slug === 'exclusive_lease') {
+    if (order.item_type === 'beat_license') {
+      issueDownloads(order, items.map((i) => i.beat_id));
+      for (const item of items) {
+        if (item.license_slug !== 'exclusive_lease') continue;
         db.prepare(
           `UPDATE beats SET status = 'sold_exclusively', featured = 0, exclusive_order_id = ?, exclusive_sold_at = ?, updated_at = ? WHERE id = ?`,
-        ).run(order.id, nowIso, nowIso, order.beat_id);
+        ).run(order.id, nowIso, nowIso, item.beat_id);
         // Version 2 let a duplicated listing point at the same master files. Take those down with the original.
         db.prepare(
           `UPDATE beats SET status = 'archived', archived_at = ?, updated_at = ?
            WHERE id != ? AND status IN ('published', 'draft') AND private_wav_path != '' AND private_wav_path = (SELECT private_wav_path FROM beats WHERE id = ?)`,
-        ).run(nowIso, nowIso, order.beat_id, order.beat_id);
-        db.prepare(`UPDATE exclusive_reservations SET status = 'converted' WHERE order_id = ?`).run(order.id);
+        ).run(nowIso, nowIso, item.beat_id, item.beat_id);
+        db.prepare(`UPDATE exclusive_reservations SET status = 'converted' WHERE order_id = ? AND beat_id = ?`).run(order.id, item.beat_id);
         db.prepare(
           `UPDATE exclusive_reservations SET status = 'released' WHERE beat_id = ? AND order_id != ? AND status = 'active'`,
-        ).run(order.beat_id, order.id);
-        logAdminAudit(db, 'EXCLUSIVE_BEAT_SOLD', 'beat', order.beat_id, {
+        ).run(item.beat_id, order.id);
+        logAdminAudit(db, 'EXCLUSIVE_BEAT_SOLD', 'beat', item.beat_id, {
           orderNumber: order.order_number,
           transactionId: params.transactionId,
           customerEmail: order.customer_email,

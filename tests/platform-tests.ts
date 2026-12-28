@@ -313,6 +313,79 @@ try {
     assert.strictEqual((await checkout(beats[4].id, 'basic_lease', { discountCode: 'LAUNCH20' })).status, 400);
   });
 
+  await test('A cart with several beats is one order: one payment, a share per beat, a license and a link for each', async () => {
+    await api('POST', '/api/admin/discounts', { code: 'CART10', kind: 'percent', amount: 10, min_subtotal_usd: 90 }, admin);
+    const one = [{ beatId: beats[4].id, licenseSlug: 'basic_lease' }];
+    const two = [...one, { beatId: beats[5].id, licenseSlug: 'basic_lease' }];
+    const small = await api('POST', '/api/checkout/discount', { code: 'CART10', items: one });
+    assert.strictEqual(small.status, 400);
+    assert.match(small.data.error, /90\.00/);
+    const quote = (await api('POST', '/api/checkout/discount', { code: 'cart10', items: two })).data;
+    assert.deepStrictEqual([quote.subtotalUsd, quote.discountUsd, quote.totalUsd], [99.98, 10, 89.98]);
+
+    const twice = await checkout('', '', { beatId: undefined, licenseSlug: undefined, items: [one[0], one[0]] });
+    assert.strictEqual(twice.status, 400, 'the same beat twice');
+
+    // The browser cannot set prices: unknown fields are ignored and the database price is charged.
+    const o = await buy('', '', { beatId: undefined, licenseSlug: undefined, items: two.map((i) => ({ ...i, price: 1 })), discountCode: 'CART10', totalUsd: 1 });
+    assert.strictEqual(o.cap.data.status, 'paid');
+    assert.strictEqual(paypal.orders.get(o.paypalOrderId)!.value, '89.98');
+    const view = (await lookup(o)).data;
+    assert.strictEqual(view.items.length, 2);
+    assert.strictEqual(Math.round((view.items[0].paid_usd + view.items[1].paid_usd) * 100), 8998);
+    for (const item of view.items) {
+      const file = await fetch(base + item.download.mp3_url);
+      assert.strictEqual(file.status, 200);
+      await file.arrayBuffer();
+      const pdf = await fetch(`${base}/api/orders/${o.orderNumber}/license.pdf?token=${o.accessToken}&item=${item.id}`);
+      assert.strictEqual(pdf.headers.get('content-type'), 'application/pdf');
+      assert.ok(pdf.headers.get('content-disposition')!.includes(item.slug));
+    }
+    const html = await (await fetch(`${base}/api/orders/${o.orderNumber}/receipt.html?token=${o.accessToken}`)).text();
+    for (const item of view.items) assert.ok(html.includes(item.title), `${item.title} on the receipt`);
+    assert.ok(!html.includes('{{'));
+    assert.strictEqual((await fetch(`${base}/api/orders/${o.orderNumber}/receipt.pdf?token=${o.accessToken}`)).status, 200);
+
+    const old = view.items.map((i: Json) => i.download.token);
+    const renewed = (await api('POST', `/api/orders/${o.orderNumber}/regenerate-download`, { token: o.accessToken })).data;
+    assert.strictEqual(renewed.downloads.length, 2);
+    assert.strictEqual((await fetch(`${base}/api/downloads/${old[1]}/mp3`)).status, 403, 'old links are revoked');
+    assert.strictEqual((await fetch(base + renewed.downloads[1].mp3_url)).status, 200);
+
+    // Another order's token opens nothing here.
+    const other = (await checkout(beats[4].id, 'basic_lease')).data;
+    assert.strictEqual((await fetch(`${base}/api/orders/${o.orderNumber}/license.pdf?token=${other.accessToken}`)).status, 403);
+
+    const top = (await api('GET', '/api/admin/insights?range=all', undefined, admin)).data;
+    assert.ok(top.best_selling.some((b: Json) => b.id === beats[5].id && b.revenue === view.items[1].paid_usd));
+  });
+
+  await test('Promo codes can be edited, paused and never bring a total below one cent', async () => {
+    const made = (await api('POST', '/api/admin/discounts', { code: 'BIGOFF', kind: 'fixed', amount: 500 }, admin)).data.discount;
+    const items = [{ beatId: beats[4].id, licenseSlug: 'basic_lease' }];
+    assert.strictEqual((await api('POST', '/api/checkout/discount', { code: 'BIGOFF', items })).data.totalUsd, 0.01);
+    assert.strictEqual((await api('PATCH', `/api/admin/discounts/${made.id}`, { amount: 5, min_subtotal_usd: 20 }, admin)).status, 200);
+    assert.strictEqual((await api('POST', '/api/checkout/discount', { code: 'BIGOFF', items })).data.totalUsd, 44.99);
+    assert.strictEqual((await api('PATCH', `/api/admin/discounts/${made.id}`, { kind: 'percent', amount: 99 }, admin)).status, 400);
+    await api('PATCH', `/api/admin/discounts/${made.id}`, { active: false }, admin);
+    assert.strictEqual((await api('POST', '/api/checkout/discount', { code: 'BIGOFF', items })).status, 400);
+    assert.strictEqual((await api('PATCH', `/api/admin/discounts/${made.id}`, { active: true })).status, 401);
+  });
+
+  await test('The launch check reports what is missing without revealing any secret', async () => {
+    assert.strictEqual((await api('GET', '/api/admin/launch-check')).status, 401);
+    const { status, data } = await api('GET', '/api/admin/launch-check', undefined, admin);
+    assert.strictEqual(status, 200);
+    const state = Object.fromEntries(data.items.map((i: Json) => [i.id, i.state]));
+    assert.strictEqual(state.paypal_secret, 'ready');
+    assert.strictEqual(state.email_key, 'missing');
+    assert.strictEqual(state.own_beats, 'missing', 'demo tracks do not count as a catalog');
+    assert.strictEqual(data.webhookUrl, 'https://store.example/api/webhooks/paypal');
+    assert.ok(data.score > 0 && data.score < 100);
+    const text = JSON.stringify(data);
+    for (const secret of ['mock-secret', 'mock-webhook', 'PlatformTests2026!', 'private-admin@example.com']) assert.ok(!text.includes(secret), secret);
+  });
+
   await test('A reported Hosted Button payment stays pending until an administrator verifies it with PayPal', async () => {
     const o = (await checkout(beats[4].id, 'basic_lease')).data;
     const notice = await api('POST', `/api/orders/${o.orderNumber}/payment-notice`, { accessToken: o.accessToken, transactionId: '5TY05013RG002845M' });

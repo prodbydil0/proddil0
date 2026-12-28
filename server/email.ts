@@ -4,6 +4,7 @@ import path from 'path';
 import { getDb } from './db';
 import { signOrderAccessToken } from './auth';
 import { buildLicensePdfBuffer } from './pdf';
+import { beatItemsOf, currentDownloads, issueDownloads, licenseSnapshotOf, type OrderBeatItem } from './orderItems';
 import type { LicenseTerms, Order } from '../src/types';
 
 export interface EmailAttachment {
@@ -82,6 +83,7 @@ const DEFAULT_BEAT_RECEIPT_TEMPLATE = `<!DOCTYPE html>
 </html>`;
 
 const DISCOUNT_ROW_REGEX = /\s*<tr>\s*<td[^>]*>\s*Discount\s*<\/td>\s*<td[^>]*>[\s\S]*?\{\{discount\}\}[\s\S]*?<\/td>\s*<\/tr>/i;
+const ITEM_ROW_REGEX = /<tr>\s*<td width="88"[\s\S]*?<\/tr>/;
 const SOCIAL_ROW_REGEX = /<a href="\{\{instagram_url\}\}"[^>]*>Instagram<\/a>[\s\S]*?<a href="\{\{beatstars_url\}\}"[^>]*>BeatStars<\/a>/i;
 
 let cachedReceiptTemplate: string | null = null;
@@ -350,80 +352,51 @@ function fetchFullOrder(orderId: string): FullOrderRow | undefined {
     .get(orderId) as FullOrderRow | undefined;
 }
 
-export function getOrCreateBeatDownloadEntitlement(order: FullOrderRow): {
-  token: string;
-  expires_at: string;
-} | null {
-  if (order.item_type !== 'beat_license' || order.payment_status !== 'paid' || !order.beat_id) {
-    return null;
-  }
-  const db = getDb();
-  const existing = db
-    .prepare(
-      `SELECT token, expires_at FROM download_entitlements
-       WHERE order_id = ? AND revoked = 0
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .get(order.id) as { token: string; expires_at: string } | undefined;
+const isPaid = (order: Pick<FullOrderRow, 'payment_status'>) => order.payment_status === 'paid' || order.payment_status === 'partially_refunded';
 
-  if (existing && new Date(existing.expires_at).getTime() > Date.now()) {
-    return existing;
-  }
-
-  const token = crypto.randomBytes(24).toString('hex');
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  db.prepare(
-    `INSERT INTO download_entitlements (id, order_id, beat_id, customer_email, token, mp3_allowed, wav_allowed, zip_allowed, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, 1, 1, 1, ?, ?)`,
-  ).run(crypto.randomUUID(), order.id, order.beat_id, order.customer_email, token, expiresAt, now.toISOString());
-
-  return { token, expires_at: expiresAt };
+/** A working download token for every beat in the order. Missing or expired ones are replaced. */
+function ensureDownloads(order: FullOrderRow, items: OrderBeatItem[]): Map<string, string> {
+  if (!isPaid(order)) return new Map();
+  const live = () => new Map(currentDownloads(order.id).filter((d) => d.expires_at > new Date().toISOString()).map((d) => [d.beat_id, d.token]));
+  const missing = items.map((i) => i.beat_id).filter((id) => !live().has(id));
+  if (missing.length) issueDownloads(order, missing);
+  return live();
 }
 
-export async function generateOrderLicensePdfAttachment(order: FullOrderRow): Promise<EmailAttachment | null> {
-  if (order.item_type !== 'beat_license' || order.payment_status !== 'paid') return null;
-
-  let snapshot: {
-    licenseName: string;
-    licenseVersion: number;
-    terms: LicenseTerms;
-    contractTemplate: string;
-  } = {
-    licenseName: String(order.license_name || 'Beat License'),
-    licenseVersion: 1,
-    terms: {} as LicenseTerms,
-    contractTemplate: 'prod.dil0 License Agreement for {{BEAT_TITLE}} — Order {{ORDER_NUMBER}}',
-  };
-  try {
-    if (order.accepted_terms_snapshot_json) {
-      const parsed = JSON.parse(order.accepted_terms_snapshot_json);
-      snapshot = { ...snapshot, ...parsed };
-    }
-  } catch {
-    // Use fallback snapshot
-  }
-
-  const pdfBuffer = await buildLicensePdfBuffer({
+export function buildItemLicensePdf(order: FullOrderRow, item: OrderBeatItem): Promise<Buffer> {
+  const snapshot = licenseSnapshotOf(item);
+  return buildLicensePdfBuffer({
     orderNumber: String(order.order_number),
     effectiveDate: String(order.paid_at || order.created_at),
     licenseName: snapshot.licenseName,
     licenseVersion: snapshot.licenseVersion || 1,
-    priceUsd: Number(order.total_usd),
+    priceUsd: item.paid_usd,
     customerName: String(order.customer_name),
     customerEmail: String(order.customer_email),
-    beatTitle: String(order.beat_title || 'Instrumental'),
-    bpm: Number(order.beat_bpm || 140),
-    musicalKey: String(order.beat_key || 'C Minor'),
-    terms: snapshot.terms,
+    beatTitle: item.title,
+    bpm: item.bpm,
+    musicalKey: item.musical_key,
+    terms: snapshot.terms as unknown as LicenseTerms,
     contractTemplate: snapshot.contractTemplate,
   });
+}
 
-  return {
-    filename: `prod-dil0-license-${order.order_number}.pdf`,
-    contentBase64: pdfBuffer.toString('base64'),
-    contentType: 'application/pdf',
-  };
+export const licenseFilename = (orderNumber: string, item: OrderBeatItem, many: boolean) =>
+  `prod-dil0-license-${orderNumber}${many ? `-${item.slug || item.beat_id}` : ''}.pdf`;
+
+/** One signed agreement per beat, attached to the receipt. */
+export async function licenseAttachments(order: FullOrderRow): Promise<EmailAttachment[]> {
+  if (order.item_type !== 'beat_license' || !isPaid(order)) return [];
+  const items = beatItemsOf(order.id);
+  const out: EmailAttachment[] = [];
+  for (const item of items) {
+    out.push({
+      filename: licenseFilename(order.order_number, item, items.length > 1),
+      contentBase64: (await buildItemLicensePdf(order, item)).toString('base64'),
+      contentType: 'application/pdf',
+    });
+  }
+  return out;
 }
 
 function renderSocialLinksHtml(instagramUrl: string, youtubeUrl: string, beatstarsUrl: string): string {
@@ -442,24 +415,20 @@ function renderSocialLinksHtml(instagramUrl: string, youtubeUrl: string, beatsta
 
 function buildBeatReceiptContent(order: FullOrderRow, cfg: ReturnType<typeof getEmailConfig>) {
   const accessToken = signOrderAccessToken(order.order_number, order.customer_email);
-  const entitlement = getOrCreateBeatDownloadEntitlement(order);
-  const downloadUrl = entitlement
-    ? `${cfg.appUrl}/api/downloads/${encodeURIComponent(entitlement.token)}/zip`
-    : `${cfg.appUrl}/orders/${encodeURIComponent(order.order_number)}?token=${encodeURIComponent(accessToken)}`;
+  const items = beatItemsOf(order.id);
+  const many = items.length > 1;
+  const downloads = ensureDownloads(order, items);
+  const zipUrl = (item: OrderBeatItem) => `${cfg.appUrl}/api/downloads/${encodeURIComponent(downloads.get(item.beat_id) || '')}/zip`;
+  const onlyItem = !many && items[0] && downloads.has(items[0].beat_id) ? items[0] : null;
+  const downloadUrl = onlyItem ? zipUrl(onlyItem) : `${cfg.appUrl}/orders/${encodeURIComponent(order.order_number)}?token=${encodeURIComponent(accessToken)}`;
   const licenseUrl = `${cfg.appUrl}/api/orders/${encodeURIComponent(order.order_number)}/license.pdf?token=${encodeURIComponent(accessToken)}`;
   const orderPageUrl = `${cfg.appUrl}/orders/${encodeURIComponent(order.order_number)}?token=${encodeURIComponent(accessToken)}`;
-  const coverUrl = safeHttpUrl(order.beat_cover_url || '', cfg.appUrl);
 
   const subtotalUsd = Number(order.subtotal_usd || 0);
   const discountUsd = Number(order.discount_usd || 0);
   const totalUsd = Number(order.total_usd || 0);
   const hasDiscount = discountUsd > 0;
 
-  const beatTitle = order.beat_title || 'Instrumental';
-  const licenseTypeLabel = normalizeLicenseTypeLabel(order.license_name, order.license_slug);
-  const bpm = String(order.beat_bpm ?? '');
-  const musicalKey = String(order.beat_key || '');
-  const fileFormats = formatFileFormats(order.license_included_files_json, order.license_slug);
   const orderDate = formatOrderDate(order.paid_at || order.created_at);
   const paymentMethod = order.payment_method === 'paypal' ? 'PayPal' : 'Demo Simulation';
   const txRef = order.paypal_capture_id || order.paypal_order_id || 'VERIFIED';
@@ -469,6 +438,39 @@ function buildBeatReceiptContent(order: FullOrderRow, cfg: ReturnType<typeof get
   const beatstarsUrl = safeHttpUrl(getSetting('beatstars_url', ''));
 
   let html = loadBeatReceiptTemplate();
+
+  // The template draws one beat. Its row is repeated for every beat in the order.
+  html = html.replace(ITEM_ROW_REGEX, (row) =>
+    items
+      .map((item) =>
+        Object.entries({
+          cover_url: safeHttpUrl(item.cover_url || '', cfg.appUrl),
+          beat_title: item.title,
+          license_type: normalizeLicenseTypeLabel(item.license_name, item.license_slug),
+          bpm: String(item.bpm ?? ''),
+          key: item.musical_key || '',
+          file_formats: formatFileFormats(item.included_files_json, item.license_slug),
+          price: item.unit_price_usd.toFixed(2),
+        })
+          .reduce((out, [key, value]) => out.split(`{{${key}}}`).join(escapeHtml(value)), row)
+          .replace(
+            '</span>',
+            many && downloads.has(item.beat_id)
+              ? `</span><br><a href="${escapeHtml(zipUrl(item))}" style="color:#000000;font-weight:700;">Download ZIP</a>&nbsp;&nbsp;<a href="${escapeHtml(`${licenseUrl}&item=${item.id}`)}" style="color:#000000;font-weight:700;">License PDF</a>`
+              : '</span>',
+          ),
+      )
+      .join(''),
+  );
+  if (many) {
+    html = html
+      .replace('Your beat<br>is ready.', 'Your beats<br>are ready.')
+      .replace('Your beat is ready. Download it', 'Your beats are ready. Download them')
+      .replace('Your license</strong>', 'Your licenses</strong>')
+      .replace('with this beat before', 'with these beats before')
+      .replace('Download license agreement (PDF)', 'Download the first license agreement (PDF)')
+      .replace('<br><br>\n  Credit the producer', '<br>Every beat has its own agreement. All of them are attached to this email and on your order page.<br><br>\n  Credit the producer');
+  }
 
   if (!hasDiscount) {
     html = html.replace(DISCOUNT_ROW_REGEX, '');
@@ -485,13 +487,6 @@ function buildBeatReceiptContent(order: FullOrderRow, cfg: ReturnType<typeof get
   const replacements: Record<string, string> = {
     customer_name: escapeHtml(order.customer_name),
     download_url: escapeHtml(safeHttpUrl(downloadUrl)),
-    cover_url: escapeHtml(coverUrl),
-    beat_title: escapeHtml(beatTitle),
-    license_type: escapeHtml(licenseTypeLabel),
-    bpm: escapeHtml(bpm),
-    key: escapeHtml(musicalKey),
-    file_formats: escapeHtml(fileFormats),
-    price: subtotalUsd.toFixed(2),
     subtotal: subtotalUsd.toFixed(2),
     discount: discountUsd.toFixed(2),
     total: totalUsd.toFixed(2),
@@ -519,7 +514,7 @@ function buildBeatReceiptContent(order: FullOrderRow, cfg: ReturnType<typeof get
   if (beatstarsUrl) socialTextLines.push(`BeatStars: ${beatstarsUrl}`);
 
   const textLines = [
-    `prod.dil0 — Your beat is ready.`,
+    many ? `prod.dil0: your beats are ready.` : `prod.dil0: your beat is ready.`,
     ``,
     `Thanks, ${order.customer_name}. Your payment went through.`,
     ``,
@@ -529,12 +524,15 @@ function buildBeatReceiptContent(order: FullOrderRow, cfg: ReturnType<typeof get
     `View receipt & individual MP3/WAV/ZIP formats:`,
     orderPageUrl,
     ``,
-    `ITEM`,
-    `${beatTitle} — ${licenseTypeLabel} license`,
-    `${bpm} BPM, ${musicalKey}`,
-    `${fileFormats}`,
-    `Price: $${subtotalUsd.toFixed(2)}`,
-    ``,
+    many ? `ITEMS` : `ITEM`,
+    ...items.flatMap((item) => [
+      `${item.title} — ${normalizeLicenseTypeLabel(item.license_name, item.license_slug)} license`,
+      `${item.bpm} BPM, ${item.musical_key}`,
+      formatFileFormats(item.included_files_json, item.license_slug),
+      ...(many && downloads.has(item.beat_id) ? [`Download: ${zipUrl(item)}`, `License: ${licenseUrl}&item=${item.id}`] : []),
+      `Price: $${item.unit_price_usd.toFixed(2)}`,
+      ``,
+    ]),
     `Subtotal: $${subtotalUsd.toFixed(2)}`,
     ...(hasDiscount ? [`Discount: -$${discountUsd.toFixed(2)}`] : []),
     `Total paid: $${totalUsd.toFixed(2)} USD`,
@@ -547,9 +545,8 @@ function buildBeatReceiptContent(order: FullOrderRow, cfg: ReturnType<typeof get
     `Billed to: ${order.customer_email}`,
     ``,
     `YOUR LICENSE`,
-    `Read what you can do with this beat before you release your song.`,
-    `Download license agreement (PDF): ${licenseUrl}`,
-    `(Also attached to this email as prod-dil0-license-${order.order_number}.pdf)`,
+    `Read what you can do with ${many ? 'each beat' : 'this beat'} before you release your song.`,
+    ...(many ? [`Every beat has its own PDF agreement, attached to this email.`] : [`Download license agreement (PDF): ${licenseUrl}`, `(Also attached to this email as prod-dil0-license-${order.order_number}.pdf)`]),
     `Credit the producer as: prod. dil0`,
     ``,
     `Questions about your order? Reply to this email or write to ${cfg.supportEmail}.`,
@@ -697,7 +694,7 @@ export function buildOrderReceiptPreview(orderId: string): {
   licenseUrl: string;
 } | null {
   const order = fetchFullOrder(orderId);
-  if (!order || order.payment_status !== 'paid') return null;
+  if (!order || !isPaid(order)) return null;
   const cfg = getEmailConfig();
   return order.item_type === 'beat_license'
     ? buildBeatReceiptContent(order, cfg)
@@ -780,10 +777,7 @@ export async function resendEmailLog(logId: string): Promise<{ ok: boolean; stat
   let attachments: EmailAttachment[] | undefined;
   if (row.event_type === 'order_confirmed_customer' && row.order_id) {
     const order = fetchFullOrder(row.order_id);
-    if (order && order.item_type === 'beat_license' && order.payment_status === 'paid') {
-      const pdfAtt = await generateOrderLicensePdfAttachment(order);
-      if (pdfAtt) attachments = [pdfAtt];
-    }
+    if (order) attachments = await licenseAttachments(order);
   }
 
   const result = await dispatchToProvider({
@@ -812,7 +806,6 @@ export async function sendOrderConfirmedEmails(orderId: string): Promise<void> {
   // 1. Customer Email Receipt (uses attached prod.dil0 HTML template + plain text + License PDF attachment)
   if (order.item_type === 'beat_license') {
     const content = buildBeatReceiptContent(order, cfg);
-    const licenseAttachment = await generateOrderLicensePdfAttachment(order);
     await recordAndSendEmail({
       orderId: order.id,
       eventType: 'order_confirmed_customer',
@@ -821,7 +814,7 @@ export async function sendOrderConfirmedEmails(orderId: string): Promise<void> {
       html: content.html,
       text: content.text,
       dedupeKey: `order_confirmed_customer:${order.id}`,
-      attachments: licenseAttachment ? [licenseAttachment] : undefined,
+      attachments: await licenseAttachments(order),
     });
   } else {
     const content = buildServiceReceiptContent(order, cfg);
@@ -838,27 +831,29 @@ export async function sendOrderConfirmedEmails(orderId: string): Promise<void> {
 
   // 2. Administrator Sale Notification Email
   if (cfg.adminEmail) {
+    const items = beatItemsOf(order.id);
     const productName =
       order.item_type === 'beat_license'
-        ? order.beat_title || 'Instrumental'
+        ? items.map((i) => i.title).join(', ') || 'Instrumental'
         : order.service_slug === 'mix_master'
           ? 'Mix & Master Service'
           : 'Custom Beat Lease';
     const productType =
       order.item_type === 'beat_license'
-        ? order.license_name || 'Beat License'
+        ? items.map((i) => i.license_name).join(', ') || 'Beat License'
         : order.service_slug === 'mix_master'
           ? 'Mix & Master Service'
           : 'Custom Beat Lease';
 
-    const isExclusive = order.item_type === 'beat_license' && order.license_slug === 'exclusive_lease';
+    const sold = items.filter((i) => i.license_slug === 'exclusive_lease').map((i) => i.title);
+    const isExclusive = sold.length > 0;
     const isService = order.item_type === 'service';
     const txRef = order.paypal_capture_id || order.paypal_order_id || 'DEMO-SIMULATION';
     const dashboardUrl = `${cfg.appUrl}/studio-admin`;
     const adminSubject = `Your sale #${order.order_number} — $${order.total_usd.toFixed(2)} USD`;
 
     const specialBannerText = isExclusive
-      ? `\nEXCLUSIVE SALE CONFIRMED\nThis beat has been automatically removed from the public store.\n`
+      ? `\nEXCLUSIVE SALE CONFIRMED\nRemoved from the public store: ${sold.join(', ')}\n`
       : isService
         ? `\nACTION REQUIRED — Review customer project requirements.\n`
         : '';
@@ -866,7 +861,7 @@ export async function sendOrderConfirmedEmails(orderId: string): Promise<void> {
     const specialBannerHtml = isExclusive
       ? `<div style="background:#8B0000;color:#F5F5F5;padding:14px 18px;margin-bottom:20px;font-weight:700;font-size:13px;">
            EXCLUSIVE SALE CONFIRMED<br/>
-           <span style="font-weight:400;">This beat has been automatically removed from the public store.</span>
+           <span style="font-weight:400;">Removed from the public store: ${escapeHtml(sold.join(', '))}</span>
          </div>`
       : isService
         ? `<div style="background:#181818;border:1px solid #10B981;color:#10B981;padding:14px 18px;margin-bottom:20px;font-weight:700;font-size:13px;">
